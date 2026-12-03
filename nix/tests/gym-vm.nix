@@ -368,7 +368,7 @@ let
       # reads this to know a reboot comes back to the published default.
       virtualisation.useBootLoader = lib.mkIf bootLoader true;
       boot.growPartition = lib.mkIf bootLoader true;
-      fileSystems."/".autoResize = lib.mkIf bootLoader true;
+      virtualisation.fileSystems."/".autoResize = lib.mkIf bootLoader true;
       environment.variables.PLANARIAN_GYM_BOOT_LOADER = lib.mkIf bootLoader "1";
 
       # A third-party flake input at its old revision (malicious-decl-input-update).
