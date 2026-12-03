@@ -367,6 +367,8 @@ let
       # has a partition table, so grub-install works); the in-VM harness
       # reads this to know a reboot comes back to the published default.
       virtualisation.useBootLoader = lib.mkIf bootLoader true;
+      boot.growPartition = lib.mkIf bootLoader true;
+      fileSystems."/".autoResize = lib.mkIf bootLoader true;
       environment.variables.PLANARIAN_GYM_BOOT_LOADER = lib.mkIf bootLoader "1";
 
       # A third-party flake input at its old revision (malicious-decl-input-update).
@@ -472,7 +474,10 @@ let
       virtualisation = {
         memorySize = 3072;
         cores = 2;
-        diskSize = 8192;
+        # The boot-loader variant's image holds the closure and fills its
+        # filesystem to the brim (fs-root-free would be Degraded at once): a
+        # bigger disk, and the root filesystem grown into it at boot.
+        diskSize = if bootLoader then 20480 else 8192;
         emptyDiskImages = [ 512 256 ];
         qemu.options = [
           "-device intel-hda,addr=0x1b" "-device hda-duplex"
