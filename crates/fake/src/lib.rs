@@ -255,6 +255,8 @@ pub struct World {
     pub auto_restarts_asked: BTreeMap<UnitId, u64>,
     /// How many commands asked for restart counts (`auto_restarts_many` is one).
     pub auto_restarts_commands: u64,
+    /// Units whose restart count cannot be read (`auto_restarts` and `auto_restarts_many` give `None`).
+    pub auto_restarts_fails: BTreeSet<UnitId>,
     /// Units that receive the signal just after their next `observe` or
     /// `observe_many` has answered: the read shows what it was, and the
     /// world changes before the daemon acts on it, as when a tick's probes
@@ -951,6 +953,9 @@ impl UnitBackend for Fake {
         let mut w = self.w();
         w.auto_restarts_commands += 1;
         *w.auto_restarts_asked.entry(id.clone()).or_default() += 1;
+        if w.auto_restarts_fails.contains(id) {
+            return None;
+        }
         w.units.get(&World::key(id)).map(|s| s.auto_restarts)
     }
 
@@ -961,6 +966,9 @@ impl UnitBackend for Fake {
         ids.iter()
             .map(|id| {
                 *w.auto_restarts_asked.entry(id.clone()).or_default() += 1;
+                if w.auto_restarts_fails.contains(id) {
+                    return None;
+                }
                 w.units.get(&World::key(id)).map(|s| s.auto_restarts)
             })
             .collect()
