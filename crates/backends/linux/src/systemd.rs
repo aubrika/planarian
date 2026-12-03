@@ -692,6 +692,24 @@ ExecMainStatus=0
         assert_eq!(auto_restarts_from(&names(&["a.service", "b.service"]), true, clash), vec![Some(1), None]);
     }
 
+    /// A name is matched whole: a name that is a substring of another unit's
+    /// `Id` or alias (`a.service` in `ba.service`) is not answered by that
+    /// unit's block, and a requested name that contains another unit's `Id` is
+    /// not either (prop-auditor, #106).
+    #[test]
+    fn a_restart_count_is_matched_on_the_whole_name() {
+        let text =
+            "Id=a.service\nNames=a.service\nNRestarts=1\n\nId=ba.service\nNames=ba.service ca.service\nNRestarts=7\n";
+        let ns = names(&["a.service", "ba.service", "ca.service", "a", "ra.service"]);
+        assert_eq!(auto_restarts_from(&ns, true, text), vec![Some(1), Some(7), Some(7), None, None]);
+        // A name only another block's longer name contains is not answered.
+        let only_long = "Id=ba.service\nNames=ba.service\nNRestarts=7\n";
+        assert_eq!(auto_restarts_from(&names(&["a.service"]), true, only_long), vec![None]);
+        // A requested name that contains a block's Id is not that block's.
+        let short = "Id=a.service\nNames=a.service\nNRestarts=1\n";
+        assert_eq!(auto_restarts_from(&names(&["ba.service"]), true, short), vec![None]);
+    }
+
     #[test]
     fn a_not_found_unit_is_absent_only_because_systemd_said_so() {
         let text = "Id=ghost.service\nLoadState=not-found\nActiveState=inactive\nSubState=dead\n";
