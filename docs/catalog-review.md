@@ -215,7 +215,7 @@ The kill cases above switch to `SIGSEGV` (as `quiet-repair-not-deferred` already
 
 ## 11. The catalog at v4.6
 
-128 entries: 95 `must-pass`, 20 `repair`, 13 `intent`. 104 run on the fake harness, 94 on the NixOS VM, and one (`quiet-reference-workload`) on the benchmark. Tags: 59 `acceptance`, 12 `bypass` (a `docs/bypasses.md` row's case), 14 `english` (one per proved invariant, written from §7's English before implementation; `planarian-gym verification` requires them).
+166 entries at main `45c7b68` (counted from `crates/gym/catalog/phase-a/` on 2026-12-03; this section first said 128, which was the count when v4.6 was written on 2026-10-30): 132 `must-pass`, 20 `repair`, 14 `intent`. 140 run on the fake harness, 101 on the NixOS VM, and one (`quiet-reference-workload`) on the benchmark. Tags (an entry may carry several): 95 `acceptance`, 12 `bypass` (a `docs/bypasses.md` row's case), 16 `english` (one per invariant with a proof claim, written from §7's English before implementation; `planarian-gym verification` requires them: the fourteen `en-i5` … `en-i23` of v4.5, and `en-i13` and `en-i17`, added when those two invariants gained proofs).
 
 v4.5 added the bypass cases (B-1 … B-16) and the fourteen English-derived entries (`en-i5` … `en-i23`); where the draft named behaviour Phase A does not have, the entry tests the English's consequence instead (`docs/deviations.md`, 2026-10-30). v4.6 adds, so far: `agent-name-collision`, `agent-run-own-principal`, `agent-has-its-users-permissions`, `approve-at-terminal-runs`, `gc-retain-all-generations`, `posture-integrity-core-script`. The rest of §15's v4.6 acceptance cases land with the §28 changes they close (rule 19(d)), each in the same commit as its change.
 
