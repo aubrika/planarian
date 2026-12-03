@@ -67,7 +67,7 @@ pkgs.testers.runNixOSTest {
         out = {}
         for u in units():
             show = dict(l.split("=", 1) for l in machine.succeed(
-                f"systemctl show -p CPUUsageNSec -p MemoryCurrent -p ControlGroup -p MainPID {u}").splitlines() if "=" in l)
+                f"systemctl show -p CPUUsageNSec -p MemoryCurrent -p ControlGroup -p MainPID -p InvocationID {u}").splitlines() if "=" in l)
             # A process in the cgroup may exit between listing it and reading
             # /proc (a short-lived child, such as a systemctl the daemon
             # spawned): a pid that has gone is skipped (`|| true` below, as the
@@ -90,7 +90,7 @@ pkgs.testers.runNixOSTest {
                 assert main != "0" and main in procs, f"planariad has no main process in its cgroup: {show}"
                 machine.succeed(f"kill -0 {main}")
             num = lambda k: int(show[k]) if show.get(k, "").isdigit() else 0
-            out[u] = (num("CPUUsageNSec"), rss, sw, num("MemoryCurrent"))
+            out[u] = (num("CPUUsageNSec"), rss, sw, num("MemoryCurrent"), show.get("InvocationID", ""))
         return out
 
     with subtest("idle"):
@@ -99,11 +99,23 @@ pkgs.testers.runNixOSTest {
         before = sample()
         machine.sleep(window)
         after = sample()
+        # The budget is read from cgroup counters that reset when a unit
+        # restarts, so a daemon that crashed and came back inside the window
+        # would leave a live main process at both samples and a small or
+        # negative delta that passes. It must be the same invocation of
+        # planariad at both samples (the main process was checked alive at
+        # each, in sample()), and no unit's CPU may have gone down.
+        d0 = before.get("planariad.service")
+        d1 = after.get("planariad.service")
+        assert d0 and d1 and d0[4] and d0[4] == d1[4], f"planariad restarted inside the idle window: {d0 and d0[4]} -> {d1 and d1[4]}"
+        for u in after:
+            if u in before:
+                assert after[u][0] >= before[u][0], f"{u}: CPU went down ({before[u][0]} -> {after[u][0]} ns): it restarted inside the window"
         # A unit that came and went inside the window is counted by its
         # later sample alone (an op unit is gone by the next one).
-        cpu = sum(after[u][0] - before.get(u, (0, 0, 0, 0))[0] for u in after) / 1e9 / window * 100
+        cpu = sum(after[u][0] - before.get(u, (0, 0, 0, 0, ""))[0] for u in after) / 1e9 / window * 100
         rss_mb = sum(v[1] for v in after.values()) / 1024
-        wakeups = sum(after[u][2] - before.get(u, (0, 0, 0, 0))[2] for u in after) / window
+        wakeups = sum(after[u][2] - before.get(u, (0, 0, 0, 0, ""))[2] for u in after) / window
         report["idle"] = {"cpu_percent_of_one_core": round(cpu, 3), "resident_mb": round(rss_mb, 1),
                           "cgroup_memory_mb": round(sum(v[3] for v in after.values()) / 2**20, 1),
                           "wakeups_per_second": round(wakeups, 2), "window_s": window, "units": sorted(after),
