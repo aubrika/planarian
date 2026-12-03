@@ -36,7 +36,7 @@ implementation it requires is listed as open or closed separately).
 | R13 | The benchmark cannot establish the full invisibility claim | closed: bench run 41338935488 (below) | idle from cgroup accounting over every Planarian service and op unit (CPUUsageNSec; RSS and wakeups of every process in them); p99 from MangoHud's per-frame log only, no fallback | §15, §21 |
 | R14 | The verification ratchet can inflate counts or lose coverage | closed | duplicate invariants and obligations rejected; a baseline invariant must still be accounted; a discharged name must be a `proof fn`, a function with `ensures` inside `verus!` or a `#[kani::proof]` harness; `[verifier]` counts tie the Verus obligations to the Verus run, which fails on a mismatch | §17a accounting checks |
 | R15 | Unsupported regressions can remain green | closed | `ci.yml` runs the fake catalog `--strict`, which applies the same rule and the same `docs/deviations.md` table to the fake harness | §15 harness contract |
-| R16 | Gate and bypass documentation lag the implementation | partly | the register was reconciled through B-19/X-11 (cae89a9 … 805cd1c); `ga-status.md`, `guarantees.md`, `AGENTS.md` still lag | rule 19(c) sweep |
+| R16 | Gate and bypass documentation lag the implementation | closed (the docs-correction PR of 3 Dec, off `45c7b68`) | the register was reconciled through B-19/X-11 (cae89a9 … 805cd1c); `ga-status.md` was refreshed (#102) and its invisibility row corrected; `guarantees.md`'s invariant table and d:a now agree with `verification-ratio.toml` and `planarian-gym verification`; `AGENTS.md` mirrors §18 rules 0–23 | rule 19(c) sweep |
 
 ## Specification decisions (S)
 

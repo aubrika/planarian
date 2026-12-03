@@ -32,6 +32,7 @@ See `animations/README.md` for timings, controls, and integration examples.
 | Small panel/toolbar symbol, 16–32 px | `marks/planarian-mark-micro-currentcolor.svg` |
 | Horizontal identity on light surfaces | `wordmarks/planarian-horizontal-light.svg` |
 | Horizontal identity on dark surfaces | `wordmarks/planarian-horizontal-dark.svg` |
+| Horizontal identity on its own tile, legible on either surface (the repository README) | `wordmarks/planarian-horizontal-light-tile.svg`, `-dark-tile.svg` |
 | Stacked wordmarks | `wordmarks/planarian-stacked-light.svg`, `-dark.svg` |
 | App launcher | `icons/planarian-app-dark.svg`, `-light.svg` |
 | Circular profile/avatar | `social/planarian-avatar-dark.svg`, `-light.svg` |

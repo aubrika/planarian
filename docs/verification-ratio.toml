@@ -113,7 +113,7 @@ assumes = ["V1", "V2", "V3"]
 
 [[invariant]]
 id = "I6"
-statement = "At most one generation-changing transaction is active; nothing executes during Activating, Published, Promoted or Reverting."
+statement = "At most one generation-changing transaction is active; nothing executes during Activating, Checking, Publishing, Published, Promoted or Reverting."
 phase = "A (proof)"
 discharged = ["txn::validate", "txn::apply", "txn::well_formed", "txn::i6_one_generation_active", "txn::compatible_exec", "txn::only_generations_publish", "txn::boot_only_never_activates"]
 assumes = ["V3", "V4", "V5", "V6", "P4"]

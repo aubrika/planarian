@@ -603,6 +603,11 @@
       "sha256": "6962dc90b77009a1ae271c52ec5577521aadd7f0ec8c35fc470c755d45dc005e"
     },
     {
+      "path": "wordmarks/planarian-horizontal-dark-tile.svg",
+      "bytes": 5333,
+      "sha256": "d16306ab96a33fe32b4b429f0f75d36768e060244b9c731dbd72b1bc4d0684de"
+    },
+    {
       "path": "wordmarks/planarian-horizontal-dark.png",
       "bytes": 30615,
       "sha256": "846ec13a842515860c88efbdc053461eeffe24d37b777394186b4287f8a04f31"
@@ -611,6 +616,11 @@
       "path": "wordmarks/planarian-horizontal-dark.svg",
       "bytes": 5277,
       "sha256": "c0d796407d506d7e90dac945c42c25bd95db821408fb0c1a384912af50f1106c"
+    },
+    {
+      "path": "wordmarks/planarian-horizontal-light-tile.svg",
+      "bytes": 5333,
+      "sha256": "a2e374fda651dbc4501b22f7e27ea55c8a567c79f0e8dfe75db2366f0081f8ad"
     },
     {
       "path": "wordmarks/planarian-horizontal-light.png",
