@@ -1,7 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: light)" srcset="assets/identity/wordmarks/planarian-horizontal-light.svg">
-    <img alt="planarian" src="assets/identity/wordmarks/planarian-horizontal-dark.svg" width="360">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/identity/wordmarks/planarian-horizontal-dark-tile.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/identity/wordmarks/planarian-horizontal-light-tile.svg">
+    <img alt="planarian" src="assets/identity/wordmarks/planarian-horizontal-light-tile.svg" width="360">
   </picture>
 </p>
 
