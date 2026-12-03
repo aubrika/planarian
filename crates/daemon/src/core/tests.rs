@@ -4278,6 +4278,54 @@ mod unmanaged_tools {
         r.core.notices.iter().filter(|n| n.as_str() == text).count()
     }
 
+    /// The invisibility budget (SPEC §21, bench run 45181133447: 3.5% of a
+    /// core where the budget is 0.5%): every unmanaged tool instance has a
+    /// hold unit in the tick's defs, a Security Service the residue rule asked
+    /// systemd's restart count of, a `systemctl` process each, every tick. The
+    /// processes a tick spawns for restart counts do not grow with the number
+    /// of unmanaged tools, and none is for a hold unit.
+    #[test]
+    fn restart_counts_are_not_asked_of_hold_units() {
+        use planarian_fake::UnitSim;
+        let asked = |instances: usize| {
+            let store = MemStore::new(8 << 20);
+            let fake = gym_world(store.clone());
+            {
+                let mut w = fake.w();
+                for g in w.gens.values_mut() {
+                    g.eval.network_tools.insert("modprobe@".to_string());
+                }
+                let now = w.now;
+                for i in 0..instances {
+                    w.units.insert(UnitId::service(&format!("modprobe@m{i}")), UnitSim::active(now));
+                }
+                w.alive.insert(100);
+            }
+            let mut j = Journal::open(store).unwrap();
+            j.append(fake.w().now, Record::KnownGood(GenerationId(1))).unwrap();
+            let core = Core::start(j, fake.clone(), OwnerId::Daemon { pid: 100, boot_id: Hash::ZERO }, config());
+            let mut r = Rig { fake, core };
+            r.ticks(3);
+            assert_eq!(r.core.unmanaged.len(), instances, "every instance is an unmanaged tool");
+            r.fake.w().auto_restarts_asked.clear();
+            r.ticks(10);
+            let asked = r.fake.w().auto_restarts_asked.clone();
+            drop(r);
+            asked
+        };
+        let base = asked(0);
+        assert!(!base.is_empty(), "the gym's Security services are still asked");
+        for n in [1usize, 8, 40, 100] {
+            let got = asked(n);
+            assert!(
+                got.keys().all(|u| crate::hold::held_by(u).is_none()),
+                "{n} instances: asked of a hold unit: {:?}",
+                got.keys().filter(|u| crate::hold::held_by(u).is_some()).take(3).collect::<Vec<_>>()
+            );
+            assert_eq!(got, base, "{n} unmanaged instances change the restart counts asked per tick");
+        }
+    }
+
     /// A protecting unmanaged tool that stops is held and alarmed once, in the
     /// spec's words; it is never restarted, never an incident, never an
     /// inferred override.

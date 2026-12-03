@@ -1855,8 +1855,15 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             // restarted between two ticks: Planarian never saw it down, but
             // it was still stopped outside Planarian (§11). Alarmed; systemd
             // has already restored it.
+            //
+            // Not a hold unit: those are Planarian's own oneshots, which
+            // systemd never restarts (`hold_def`: no restart policy, desired
+            // Stopped), and each query is a `systemctl` process every tick
+            // for every network tool instance there is (the idle budget,
+            // SPEC §21).
             if def.sensitivity.contains(Sensitivity::Security)
                 && def.id.kind == UnitKind::Service
+                && crate::hold::held_by(u).is_none()
                 && let Some(n) = self.b.units().auto_restarts(u)
             {
                 let before = self.prev_auto_restarts.insert(u.clone(), n);
