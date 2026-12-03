@@ -68,13 +68,19 @@ pkgs.testers.runNixOSTest {
         for u in units():
             show = dict(l.split("=", 1) for l in machine.succeed(
                 f"systemctl show -p CPUUsageNSec -p MemoryCurrent -p ControlGroup {u}").splitlines() if "=" in l)
+            # A process in the cgroup may exit between listing it and reading
+            # /proc (a short-lived child, such as a systemctl the daemon
+            # spawned): a pid that has gone is skipped (`|| true` below, as the
+            # shell here runs with pipefail), not a failure of the sample. The
+            # unit's CPU comes from the cgroup's own accounting, which keeps
+            # what such a child used; only its context switches are lost.
             cg = show.get("ControlGroup", "")
             procs = machine.succeed(f"cat /sys/fs/cgroup{cg}/cgroup.procs 2>/dev/null || true").split() if cg else []
             rss = sum(int(x) for x in machine.succeed(
-                "for p in " + " ".join(procs) + "; do sed -n 's/^VmRSS:[[:space:]]*\\([0-9]*\\).*/\\1/p' /proc/$p/status 2>/dev/null; done"
+                "for p in " + " ".join(procs) + "; do sed -n 's/^VmRSS:[[:space:]]*\\([0-9]*\\).*/\\1/p' /proc/$p/status 2>/dev/null || true; done"
             ).split()) if procs else 0
             sw = sum(int(x) for x in machine.succeed(
-                "for p in " + " ".join(procs) + "; do cat /proc/$p/task/*/status 2>/dev/null; done"
+                "for p in " + " ".join(procs) + "; do cat /proc/$p/task/*/status 2>/dev/null || true; done"
                 " | sed -n 's/^\\(non\\)\\?voluntary_ctxt_switches:[[:space:]]*//p'").split()) if procs else 0
             num = lambda k: int(show[k]) if show.get(k, "").isdigit() else 0
             out[u] = (num("CPUUsageNSec"), rss, sw, num("MemoryCurrent"))
