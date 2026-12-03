@@ -39,10 +39,10 @@ sites), **internal-unproven count = 5** (U1–U5, reported apart), and
 **global d:a = 47:56**, because I17–I19, I21 and I22 now cite the unproven
 code they rest on. Re-baselined on 2026-10-31 by owner decision: I9, I24 and
 I25 were accounted (they had no row), adding six assumptions and no
-obligation, so **global d:a = 47:62**; the trust count stays 37. Per invariant with a proof claim in Phase A (from
+obligation, so **global d:a was 47:62** at that baseline; the trust count stays 37. Since then I13 (the residue classifier's Kani harnesses) and I17 (`is_administrator`) were proved, which adds five obligations and one assumption: **global d:a is now 52:63** (see "Phase A proof status" below). Per invariant with a proof claim in Phase A (from
 `planarian-gym verification` at v4.6): I5 4:3, I6 7:5, I8 1:1, I10 1:2,
-I11 2:2, I12 9:8, I14 1:2, I15 2:2, I16 2:3, I18 5:3, I19 3:3, I21 2:4,
-I22 5:4, I23 3:1. I1–I4, I7, I13, I17 and I20 are tested, not proved
+I11 2:2, I12 9:8, I13 3:2 (partly: the residue classifier by Kani, the incident manager by test), I14 1:2, I15 2:2, I16 2:3, I17 2:2, I18 5:3, I19 3:3, I21 2:4,
+I22 5:4, I23 3:1. I1–I4, I7, I9 and I20 are tested, not proved
 (their proof phases are in SPEC §7); I24 and I25 (v4.6) are tested.
 Every invariant with a proof claim has a catalog entry written from its
 English (tag `english`), which `planarian-gym verification` requires.
@@ -74,7 +74,7 @@ not called here.
 count** (V, P and G entries in `assumptions.md` plus `external_body` and
 `assume` sites: 37 after the v4.5 re-accounting), the **internal-unproven
 count** (U entries: Planarian's own unproven code the gates take input from:
-5), and **d:a** (47:62). It also checks `docs/bypasses.md`'s format and lists
+5), and **d:a** (47:62 at the 2026-10-31 baseline; 52:63 now). It also checks `docs/bypasses.md`'s format and lists
 its open rows by severity (§17b). On every push it fails if any number
 regresses or the register is malformed; with `--gate` (run at every phase
 gate) it also fails on an open High row. The v4.5 re-accounting and its
