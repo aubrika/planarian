@@ -126,8 +126,10 @@ pub fn plan(entry: &T) -> Plan {
             changed_generation = true;
         }
         // The test VM boots its kernel directly, not through its boot menu,
-        // so a reboot always comes back to the system it was started with.
-        if s(st, "raw") == "reboot" && changed_generation {
+        // so a reboot always comes back to the system it was started with,
+        // unless the VM boots through a boot loader (PLANARIAN_GYM_BOOT_LOADER,
+        // set by the boot-loader variant in nix/tests/gym-vm.nix).
+        if s(st, "raw") == "reboot" && changed_generation && std::env::var_os("PLANARIAN_GYM_BOOT_LOADER").is_none() {
             p.steps.push("unsupported: booting a published generation (the test VM has no boot loader)".into());
             continue;
         }

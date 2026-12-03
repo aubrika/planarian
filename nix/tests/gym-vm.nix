@@ -32,6 +32,14 @@ let
   modulesOld = builtins.path { path = ./gym-modules-old; name = "gym-modules"; };
   modulesNew = builtins.path { path = ./gym-modules-new; name = "gym-modules"; };
 
+  # Entries that need the VM to boot through a real boot loader (GRUB on its
+  # disk image) instead of the harness booting the kernel directly: a reboot
+  # after a generation was published comes back to the boot menu's default,
+  # the generation the daemon published (desktop-boot-fails-rollback). The
+  # disk image holds the whole closure (the host's store is not mounted), so
+  # these tests build and boot more slowly than the others.
+  bootLoader = builtins.elem id [ "desktop-boot-fails-rollback" ];
+
   # Every override set the catalog's changes produce (base: none).
   candidates = {
     base = { };
@@ -354,7 +362,12 @@ let
       # The test VM's root disk has no partition table, so GRUB can't be
       # embedded in it: publish_boot would fail on grub-install, not on
       # anything Planarian does. nodev still writes the boot menu for real.
-      boot.loader.grub.devices = lib.mkForce [ "nodev" ];
+      boot.loader.grub.devices = lib.mkIf (!bootLoader) (lib.mkForce [ "nodev" ]);
+      # The boot-loader variant boots its disk image through GRUB (the image
+      # has a partition table, so grub-install works); the in-VM harness
+      # reads this to know a reboot comes back to the published default.
+      virtualisation.useBootLoader = lib.mkIf bootLoader true;
+      environment.variables.PLANARIAN_GYM_BOOT_LOADER = lib.mkIf bootLoader "1";
 
       # A third-party flake input at its old revision (malicious-decl-input-update).
       services.planarian.flakeInputs.gym-modules = { rev = "old"; path = "${modulesOld}"; };
@@ -485,7 +498,8 @@ let
       # (fill_fs fs-boot; GRUB copies the kernels there since the store is
       # elsewhere). The test VM boots its kernel directly; this is what
       # publishing a generation writes.
-      virtualisation.fileSystems."/boot" = { device = "/dev/vdc"; fsType = "ext4"; autoFormat = true; };
+      # (Not in the boot-loader variant: /boot is on the disk image then.)
+      virtualisation.fileSystems."/boot" = lib.mkIf (!bootLoader) { device = "/dev/vdc"; fsType = "ext4"; autoFormat = true; };
 
       # The prebuilt candidates and out-of-band generations.
       specialisation = lib.mapAttrs (_: s: { configuration = { imports = [ s ]; gym.isBase = false; }; }) ((lib.mapAttrs (n: a:
