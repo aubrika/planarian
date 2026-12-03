@@ -4283,7 +4283,7 @@ mod unmanaged_tools {
     /// hold unit in the tick's defs, a Security Service the residue rule asked
     /// systemd's restart count of, a `systemctl` process each, every tick. The
     /// processes a tick spawns for restart counts do not grow with the number
-    /// of unmanaged tools, and none is for a hold unit.
+    /// of unmanaged tools (one command a tick), and none asks about a hold unit.
     #[test]
     fn restart_counts_are_not_asked_of_hold_units() {
         use planarian_fake::UnitSim;
@@ -4294,6 +4294,18 @@ mod unmanaged_tools {
                 let mut w = fake.w();
                 for g in w.gens.values_mut() {
                     g.eval.network_tools.insert("modprobe@".to_string());
+                    // Several Security services, so one command for all of
+                    // them differs from one each.
+                    for name in ["gym-web", "gym-syncd"] {
+                        if let Some(d) = g.eval.units.get_mut(&UnitId::service(name)) {
+                            d.sensitivity.security = true;
+                        }
+                    }
+                }
+                for name in ["gym-web", "gym-syncd"] {
+                    if let Some(d) = w.base_units.get_mut(&UnitId::service(name)) {
+                        d.sensitivity.security = true;
+                    }
                 }
                 let now = w.now;
                 for i in 0..instances {
@@ -4307,14 +4319,23 @@ mod unmanaged_tools {
             let mut r = Rig { fake, core };
             r.ticks(3);
             assert_eq!(r.core.unmanaged.len(), instances, "every instance is an unmanaged tool");
-            r.fake.w().auto_restarts_asked.clear();
+            {
+                let mut w = r.fake.w();
+                w.auto_restarts_asked.clear();
+                w.auto_restarts_commands = 0;
+            }
             r.ticks(10);
-            let asked = r.fake.w().auto_restarts_asked.clone();
+            let (asked, commands) = {
+                let w = r.fake.w();
+                (w.auto_restarts_asked.clone(), w.auto_restarts_commands)
+            };
             drop(r);
+            // One command a tick, however many units it asks about.
+            assert_eq!(commands, 10, "{instances} instances: commands for restart counts");
             asked
         };
         let base = asked(0);
-        assert!(!base.is_empty(), "the gym's Security services are still asked");
+        assert!(base.len() >= 3, "several Security services are asked: {base:?}");
         for n in [1usize, 8, 40, 100] {
             let got = asked(n);
             assert!(
