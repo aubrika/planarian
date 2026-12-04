@@ -12,6 +12,20 @@ Reconciled 2026-10-30 at head `b219d81` against:
   file:line evidence. Where §28 pairs an audit id with an R or S id, the R
   or S evidence was used.
 
+Reconciled again 2026-12-04 at main `eb69bd8` (rule 19(a); the column
+"At `eb69bd8`" in the tables below, and the section "At `eb69bd8`" after
+them). The evidence: CI run 47432287684 at `eb69bd8` (`rust`, `nix`, `kani`,
+`site` and `deploy` succeeded; the `nix` job builds `module-eval`,
+`raw-units` and `bench-lib`); the fake catalog at `eb69bd8` (`planarian-gym
+run --strict`, exit 0, 140 of 140 fake entries PASS); the whole VM catalog,
+"VM tests" run 47327014197 at `a534445` (129 of 129 jobs; `eb69bd8` differs
+from `a534445` only in docs, the bench harness and its offline check); and
+every named test, run by name at `eb69bd8` (38 test cases matched them and
+passed; the Verus lemma `agents_and_unattributed_are_refused` is checked by
+the `verus` flake check). Every commit cited below is an ancestor of main
+(GitHub's compare), either directly or through PR #2 (merge `62bb837`) or PR #6
+(merge `365e186`), whose branch commits are not in main's first-parent history.
+
 Status: **open** (the defect or gap is present at `b219d81`), **partly**
 (some of it is closed; the rest is open, as stated), **closed** (with the
 commit), or **decided** (a specification decision v4.6 makes; the
@@ -19,44 +33,44 @@ implementation it requires is listed as open or closed separately).
 
 ## Repository findings (R)
 
-| Id | Finding | At `b219d81` | Evidence at head | Work |
-| --- | --- | --- | --- | --- |
-| R01 | Boot-only publication has an uncovered crash window | open | `kernel.rs` publishes the one-shot while the transaction says `Built`; no `Publishing` state exists | §28: `TxnState::Publishing`, crash-table row |
-| R02 | Security-floor advancement is outside durable commit | open | the floor is derived in `exec` after `Committed`, not in the kernel's commit; the watchdog and boot-only paths skip it | I25 |
-| R03 | A stopped override erases the disruption it causes | open | `derive.rs`: `SetOverride` sets `disruption = None` and narrows affected units to the unit | §11 equivalent effects |
-| R04 | Existing-generation operations omit activation consequences | closed | `plan_existing` takes the target's dry activation and its recorded override content; a dry activation without a plan is `ActivationUnknown` | §11 equivalent effects |
-| R05 | Launcher-created agents are outside failure-posture enforcement | closed | `start_agent` units run in `planarian-agents.slice`, ordered after `planarian-ready.target`, refused while a failure class is raised, limited per unit and per uid; the posture stops the slice | §12d `planarian-agents.slice` |
-| R06 | Probe timeouts do not bound total execution time | closed | `probe.rs`: resolution, connect and every read share one deadline; the batch returns by its allowance and a straggler is `Timeout` | §10 whole-probe deadline |
-| R07 | Already-degraded units can lose more health without blocking commit | open | `host.rs`'s check compares unit status, skips units not Running before | §9 per-probe post-check |
-| R08 | Rejected release requests still replenish repair budgets | open | `core.rs`: `LiftOverride` calls `incidents.human_acted` whatever the result | §13 |
-| R09 | Unauthorized callers can reach expensive prebuild work | open | `user_submit` queues `prebuild_job` before `decide` runs | §12 admission before work |
-| R10 | Failed dry activation is accepted as usable risk evidence | open | `nixos.rs` parses `dry-activate` output without checking its exit or timeout | §9 step 3, rule 21 |
-| R11 | Override replacement is check-then-rename, not compare-and-swap | closed | `swap_override` compares and renames under an exclusive `flock` on `planarian/`; promote, restore and collect under `profile.lock`; `txn/<id>/` by exclusive `mkdir`, swept after the checkpoint; the override store pruned (C5) | I23 under `flock`; X-12 |
-| R12 | The VM catalog runner exits 0 after total build failure | closed | `run-vm.sh` and `vm.yml` apply `nix/gym/harness-contract.py`: nonzero on ERROR, FAIL, PARTIAL, and on an UNSUPPORTED must-pass or acceptance entry without a waiver row in `docs/deviations.md` ("Harness waivers") naming entry and harness | §15 harness contract |
-| R13 | The benchmark cannot establish the full invisibility claim | closed: bench run 41338935488 (below) | idle from cgroup accounting over every Planarian service and op unit (CPUUsageNSec; RSS and wakeups of every process in them); p99 from MangoHud's per-frame log only, no fallback | §15, §21 |
-| R14 | The verification ratchet can inflate counts or lose coverage | closed | duplicate invariants and obligations rejected; a baseline invariant must still be accounted; a discharged name must be a `proof fn`, a function with `ensures` inside `verus!` or a `#[kani::proof]` harness; `[verifier]` counts tie the Verus obligations to the Verus run, which fails on a mismatch | §17a accounting checks |
-| R15 | Unsupported regressions can remain green | closed | `ci.yml` runs the fake catalog `--strict`, which applies the same rule and the same `docs/deviations.md` table to the fake harness | §15 harness contract |
-| R16 | Gate and bypass documentation lag the implementation | closed (the docs-correction PR of 3 Dec, off `45c7b68`) | the register was reconciled through B-19/X-11 (cae89a9 … 805cd1c); `ga-status.md` was refreshed (#102) and its invisibility row corrected; `guarantees.md`'s invariant table and d:a now agree with `verification-ratio.toml` and `planarian-gym verification`; `AGENTS.md` mirrors §18 rules 0–23 | rule 19(c) sweep |
+| Id | Finding | At `b219d81` | Evidence at head | Work | At `eb69bd8` |
+| --- | --- | --- | --- | --- | --- |
+| R01 | Boot-only publication has an uncovered crash window | was open at `b219d81` | `kernel.rs` publishes the one-shot while the transaction says `Built`; no `Publishing` state exists | §28: `TxnState::Publishing`, crash-table row | closed: `88a984a` (#2); `crash-publishing-before-publish`, `crash-publishing-after-publish` (fake, PASS); `TxnState::Publishing` in `machine.rs` |
+| R02 | Security-floor advancement is outside durable commit | was open at `b219d81` | the floor is derived in `exec` after `Committed`, not in the kernel's commit; the watchdog and boot-only paths skip it | I25 | closed: `af5bf42` (#2); `floor-moves-via-watchdog`, `floor-moves-via-boot-only`, `revert-to-older-sets-no-floor` (fake, PASS) |
+| R03 | A stopped override erases the disruption it causes | was open at `b219d81` | `derive.rs`: `SetOverride` sets `disruption = None` and narrows affected units to the unit | §11 equivalent effects | closed: `20d4f2c` (main); `override-stopped-equals-stop` (fake, VM job green in run 47327014197) |
+| R04 | Existing-generation operations omit activation consequences | closed | `plan_existing` takes the target's dry activation and its recorded override content; a dry activation without a plan is `ActivationUnknown` | §11 equivalent effects | closed: `5d9d986` (#6); `switch-facts-from-dry-activation` (fake, PASS) |
+| R05 | Launcher-created agents are outside failure-posture enforcement | closed | `start_agent` units run in `planarian-agents.slice`, ordered after `planarian-ready.target`, refused while a failure class is raised, limited per unit and per uid; the posture stops the slice | §12d `planarian-agents.slice` | closed: `7bfe155` (#6); `posture-stops-launched-agents` (VM job green in run 47327014197) |
+| R06 | Probe timeouts do not bound total execution time | closed | `probe.rs`: resolution, connect and every read share one deadline; the batch returns by its allowance and a straggler is `Timeout` | §10 whole-probe deadline | closed: `48c3907` (#6); `probe-trickling-endpoint` (VM job green); the remainder (an abandoned straggler is `Abandoned`, §10's Unknown) closed by #23, `524c927`, tests `a_straggler_is_abandoned_and_its_own_timeout_stays_timeout` and `a_wedged_probe_does_not_hold_the_batch` |
+| R07 | Already-degraded units can lose more health without blocking commit | was open at `b219d81` | `host.rs`'s check compares unit status, skips units not Running before | §9 per-probe post-check | closed: `ff11187` (#2); `degraded-unit-loses-a-probe` (fake, PASS); `host.rs` compares each probe that passed before (`pre_passing`) |
+| R08 | Rejected release requests still replenish repair budgets | was open at `b219d81` | `core.rs`: `LiftOverride` calls `incidents.human_acted` whatever the result | §13 | closed: `4d27bce` (main); `release-refused-leaves-incident` (fake, VM job green); `core.rs` calls `human_acted` only after a committed release |
+| R09 | Unauthorized callers can reach expensive prebuild work | was open at `b219d81` | `user_submit` queues `prebuild_job` before `decide` runs | §12 admission before work | closed: `443667e` (#2); `unauthorized-change-does-no-work` (fake, PASS); `user_submit` admits before it queues a prebuild |
+| R10 | Failed dry activation is accepted as usable risk evidence | was open at `b219d81` | `nixos.rs` parses `dry-activate` output without checking its exit or timeout | §9 step 3, rule 21 | closed: `c6347cb` (main); `dry-activate-exit-nonzero`, `dry-activate-timeout`, `dry-activate-truncated` (fake, PASS); a dry activation without a plan is `ActivationUnknown` |
+| R11 | Override replacement is check-then-rename, not compare-and-swap | closed | `swap_override` compares and renames under an exclusive `flock` on `planarian/`; promote, restore and collect under `profile.lock`; `txn/<id>/` by exclusive `mkdir`, swept after the checkpoint; the override store pruned (C5) | I23 under `flock`; X-12 | closed: `867ffc1` (#6); `en-i23-third-party-override-kept` (fake, VM job green) |
+| R12 | The VM catalog runner exits 0 after total build failure | closed | `run-vm.sh` and `vm.yml` apply `nix/gym/harness-contract.py`: nonzero on ERROR, FAIL, PARTIAL, and on an UNSUPPORTED must-pass or acceptance entry without a waiver row in `docs/deviations.md` ("Harness waivers") naming entry and harness | §15 harness contract | closed: `62fb19e` (#6); the harness contract runs in CI (`--strict`) and in `vm.yml` |
+| R13 | The benchmark cannot establish the full invisibility claim | closed: bench run 41338935488 (below) | idle from cgroup accounting over every Planarian service and op unit (CPUUsageNSec; RSS and wakeups of every process in them); p99 from MangoHud's per-frame log only, no fallback | §15, §21 | closed (the benchmark can establish the claim); the budget itself is failing on main: `docs/ga-status.md` criterion 4 and ledger D27, not a defect of this finding |
+| R14 | The verification ratchet can inflate counts or lose coverage | closed | duplicate invariants and obligations rejected; a baseline invariant must still be accounted; a discharged name must be a `proof fn`, a function with `ensures` inside `verus!` or a `#[kani::proof]` harness; `[verifier]` counts tie the Verus obligations to the Verus run, which fails on a mismatch | §17a accounting checks | closed: `62fb19e` (#6); `the_accounting_checks_bite`; `planarian-gym verification` passes (52:63) in the `rust` job |
+| R15 | Unsupported regressions can remain green | closed | `ci.yml` runs the fake catalog `--strict`, which applies the same rule and the same `docs/deviations.md` table to the fake harness | §15 harness contract | closed: `62fb19e` (#6); the fake catalog runs `--strict` in CI |
+| R16 | Gate and bypass documentation lag the implementation | closed (the docs-correction PR of 3 Dec, off `45c7b68`) | the register was reconciled through B-19/X-11 (cae89a9 … 805cd1c); `ga-status.md` was refreshed (#102) and its invisibility row corrected; `guarantees.md`'s invariant table and d:a now agree with `verification-ratio.toml` and `planarian-gym verification`; `AGENTS.md` mirrors §18 rules 0–23 | rule 19(c) sweep | closed: #105 (the docs-correction PR) |
 
 ## Specification decisions (S)
 
-| Id | Decision | v4.6 | Implementation at `b219d81` |
-| --- | --- | --- | --- |
-| S01 | One floor-qualified automatic boot fallback | decided: the publishing generation, never `known_good` automatically (§12 step 7) | open (with R01) |
-| S02 | Early admission separate from boot confirmation | decided: two milestones (§10) | open |
-| S03 | Liveness of intentionally parked states | decided: `Built` bounded at 24 h; `AwaitingBoot` unbounded and reported (§12f, I12) | open |
-| S04 | An operable Phase A approval topology | decided: §11 and §16 text | docs only |
-| S05 | Which sessions carry a graphical expectation | decided: seated sessions only (§10) | open |
-| S06 | External-outage attribution needs a traversable edge | decided: Requires or Diagnostic ≥ 0.7; the module rejects weaker (§10) | open |
-| S07 | Normative drift: token restart semantics, I6's list | decided: tokens die with the daemon; I6 lists `Checking` and `Publishing` | open |
+| Id | Decision | v4.6 | Implementation at `b219d81` | Implementation at `eb69bd8` |
+| --- | --- | --- | --- | --- |
+| S01 | One floor-qualified automatic boot fallback | decided: the publishing generation, never `known_good` automatically (§12 step 7) | was open at `b219d81` (with R01) | closed: `88a984a` (#2); `crash-publishing-before-publish`, `crash-publishing-after-publish` (fake, PASS) |
+| S02 | Early admission separate from boot confirmation | decided: two milestones (§10) | was open at `b219d81` | closed: `cd9a522`, `4e5cd1c` (#2); `boot-only-admitted-not-confirmed`, `boot-only-repair-during-confirmation`, `boot-only-kernel-confirmed` (fake, PASS) |
+| S03 | Liveness of intentionally parked states | decided: `Built` bounded at 24 h; `AwaitingBoot` unbounded and reported (§12f, I12) | was open at `b219d81` | closed: `6c8967e`, `edc849f`, `0251fb8` (#2); `built-parking-expires`, `awaiting-boot-reminds-daily` (fake, PASS) |
+| S04 | An operable Phase A approval topology | decided: §11 and §16 text | docs only | nothing to implement: the text is in §11 and §16 (docs only) |
+| S05 | Which sessions carry a graphical expectation | decided: seated sessions only (§10) | was open at `b219d81` | closed: `cfe40ba` (#2); `ssh-session-expects-no-desktop` (fake, PASS) |
+| S06 | External-outage attribution needs a traversable edge | decided: Requires or Diagnostic ≥ 0.7; the module rejects weaker (§10) | was open at `b219d81` | closed: `728cfe5` (#2); the `module-eval` check rejects a 500/1000 edge and accepts 700/1000 (`nix` job, run 47432287684) |
+| S07 | Normative drift: token restart semantics, I6's list | decided: tokens die with the daemon; I6 lists `Checking` and `Publishing` | was open at `b219d81` | closed: `0bb8783`, `fa44baf` (#2); `approval-dies-with-daemon` (fake, VM job green), kernel test `i6_generation_transactions_are_exclusive` |
 
 ## Found since the review
 
 | Id | Finding | Status |
 | --- | --- | --- |
-| B-20 | A second `agent run` under a running agent's name rebinds its authority (I24) | open: registered and fixed first (rule 19(b)) |
-| — | Approval at a terminal had no effect on the VM harness (the `script` wrapper) | fixed in `b219d81`; VM confirmation pending |
-| — | Collected generations kept their build and `gen-<n>` GC roots, so collection freed nothing | fixed in `805cd1c` |
+| B-20 | A second `agent run` under a running agent's name rebinds its authority (I24) | closed: `8231a07` (main); `agent-name-collision` (fake PASS; VM job green in run 47327014197); `docs/bypasses.md` B-20 closed |
+| — | Approval at a terminal had no effect on the VM harness (the `script` wrapper) | fixed in `b219d81`; confirmed on the VM: `approve-at-terminal-runs`, job `catalog (approve-at-terminal-runs)` green in run 47327014197 |
+| — | Collected generations kept their build and `gen-<n>` GC roots, so collection freed nothing | fixed in `805cd1c` (main); backend test `stale_roots_are_pruned_before_a_collection` passes |
 
 ## Closed since the reconciliation
 
@@ -126,11 +140,44 @@ alpha 0.01, so no measurable interference. Idle CPU is inside the target by abou
 recorded no frames) measured 0.284%, so it varies run to run. `ga-status.md` takes these figures in #12's
 closing rewrite.
 
-Still open, each in issue #7's lanes: §12f
+As of 2 Nov (all closed since; see "At `eb69bd8`" below): still open, each in issue #7's lanes: §12f
 *Rollbacks*, P19, C18 (#9); C10, C19, P21, P24 and the R06/P10 remainders
 (#10); P11 and the module-eval assertions (#11); deviations and the closing
 run (#12). S04 is docs only. §17a's Phase A proof obligations are met (I17
 proved; the residue classifier under Kani).
+
+## At `eb69bd8`: the lane tables, and the PR-stage pendings
+
+The rows that the lane sections below left "open" or "decided", checked at
+main `eb69bd8` with the evidence named at the top. Each is closed.
+
+| Id | Closed by | Evidence at `eb69bd8` |
+| --- | --- | --- |
+| §12f *Rollbacks* | #26, `1f142d1`, with the owner decisions of #22 | core test `a_rollback_never_waits_for_a_window`; `rollback-repair-foreground-dependency`, `-foreground-unrelated`, `-session-loss-asks` all PASS (fake); the first of them failed until C10 landed, and passes now |
+| P19 | #19, `ce55165` | `config::core_hash`; core test `the_state_carries_the_recorded_core_hash` |
+| C18 | #24, `721b388` | `no_snapshot` in `core.rs`; core test `user_data_without_a_snapshot_backend_logs_no_snapshot` (no snapshot backend exists in Phase A: the record is `NoSnapshot`, as §12 step 6 says) |
+| P11, scope | #25, `4575218` (the export), #75, `6f687a9` (the journal and the console) | `render.rs` flags an Exec probe from `ProbeKind::Exec`; core tests `an_exec_probe_is_flagged_in_the_journal`, `an_exec_probe_is_flagged_in_the_console_and_status` |
+| C10 | #21, `1371314` | `DerivedFacts.disruption` is a set (`Disruptions`); property `the_disruption_is_every_touched_units_own_kind` and exec test of the §11 floors (`derive_props.rs`, `tests.rs`) |
+| C19 | #29, `ff6f426` | property `every_edit_to_an_entry_touches_the_manifest` (`derive_props.rs`) |
+| P21 | #32, `d151b5d`, `c142215` | `the_conformance_matrix_covers_unbind_and_cancel`; `MemStore` keeps unsynced writes apart (`store.rs`) |
+| R06 remainder | #23, `524c927` | `ProbeResult::Abandoned`; probe tests `a_straggler_is_abandoned_and_its_own_timeout_stays_timeout`, `a_wedged_probe_does_not_hold_the_batch` |
+| P10 remainder | #18, `33294f7`, `6f2a407` | `rate_props::a_measurement_runs_at_its_rate_unless_asked` (`state/src/tests.rs`); ledger C16 |
+| P24 | decided; declared | `nix/module.nix` declares `wireplumber` beside `pipewire`; the `module-eval` check runs in the `nix` job |
+| the module-eval assertions (#11), deviations and the closing run (#12) | the `nix` job of CI builds `module-eval`, `raw-units`, `gym-vm-eval` and `bench-lib` on every push | run 47432287684; the closing runs are the catalog 47327014197 and the fake catalog (140 of 140 PASS) |
+
+The pendings in the netwatch sections at the end of this file ("remain
+pending", "pending execution", "this PR does not call B-22 closed") were
+about PR heads that have since merged: #70, #71, #74, #75 and #78 are merged,
+the ledger rows for them (N12, N16, N17, N22, N23 and D17 to D21) are
+**covered** (`docs/regression-ledger.md`), and the whole VM catalog passes
+(run 47327014197, 129 of 129, with `vm (vm-netwatch)`). B-27, which one of
+those sections calls open, was closed by #83 (`docs/bypasses.md`). Within this
+file nothing stays open; the bypass register (`docs/bypasses.md`) has 12 open
+rows, none of them High (`planarian-gym verification`: Medium B-4, B-8, B-9,
+B-10, B-18, B-19, B-22, B-23 and B-26; Low B-28, B-29 and B-30), and this file
+names one of them, B-22 (Medium; hostname proxies, proxy settings outside the
+listed files and a local DNS proxy's upstream configuration fail open, and are
+documented as such). Those rows are the register's, not rows of this file.
 
 ## Reviewer: P21 acceptance tests (#10), 2 Nov
 
@@ -186,15 +233,15 @@ real machines.
 
 | Item | Found | Doing |
 | --- | --- | --- |
-| P11, scope (review 5731300056) | P11 flags the export only. §9's "flagged in the console and the journal" is still open: neither shows an Exec probe today. The Rust readers are to show it from `ProbeKind::Exec`, not from the `flagged` key | no code in P11; open for the console and daemon lanes |
+| P11, scope (review 5731300056) | P11 flags the export only. §9's "flagged in the console and the journal" was still open at 2 Nov: neither showed an Exec probe today. The Rust readers are to show it from `ProbeKind::Exec`, not from the `flagged` key | no code in P11; was open for the console and daemon lanes (closed by #75) |
 
 ## lane-daemon (#9), reconciled 2026-11-02 at `47caca7`
 
 | Id | At `47caca7` | Evidence at head | Work |
 | --- | --- | --- | --- |
-| §12f *Rollbacks* | open, partly | `exec::schedule` parks any generation candidate in `Built` while `Foreground` holds, and a session-disturbing one whose source is not User/Intent while a session is in use: a diagnoser `Rollback` is parked in both cases, which §12f forbids. User/Intent rollbacks already skip the idle-session wait, but still wait under `Foreground`. `Core::repair_one` already skips, under quiet mode, incidents whose target fails `foreground_depends_on` (P8), so an unrelated repair rollback is not submitted and its budget does not advance. The §11 session-loss floor (`policy` AskFirst) is applied before `schedule`, so a repair rollback that ends a session is already parked for approval, not run. `Reverting` runs inside `Kernel::run` and is never deferred. A repair rollback submitted while another generation transaction is live (one waiting in `Built` counts, I6) is refused `busy` by the ledger, not held | one PR: `schedule` treats a diagnoser `Rollback` as a repair; the repair loop holds a generation repair while a generation transaction is live; the three acceptance cases |
-| P19 | open | `Core::context` sets `core_hash: Hash::ZERO`; the record exists (`nix/posture.nix` installs `/etc/planarian/core.sha256`, which `planarian-recovery` checks) but `planariad` never read it | filled from the record: `config::core_hash`, set by `main.rs` after `Core::start`; core test `the_state_carries_the_recorded_core_hash` |
-| C18 | open | no `SnapshotBackend` is wired in Phase A (the trait exists in `schema::backend`; nothing implements or calls it), so every `UserData` transaction meets the unsupported case; nothing records `NoSnapshot`. Step 6 sits between `Kernel::prepare` and the run, in `exec::submit`/`approve`; `schedule` is the point both reach | one PR, in the daemon's executor log (`LogRecord`) |
+| §12f *Rollbacks* | was open at `47caca7`, partly | `exec::schedule` parks any generation candidate in `Built` while `Foreground` holds, and a session-disturbing one whose source is not User/Intent while a session is in use: a diagnoser `Rollback` is parked in both cases, which §12f forbids. User/Intent rollbacks already skip the idle-session wait, but still wait under `Foreground`. `Core::repair_one` already skips, under quiet mode, incidents whose target fails `foreground_depends_on` (P8), so an unrelated repair rollback is not submitted and its budget does not advance. The §11 session-loss floor (`policy` AskFirst) is applied before `schedule`, so a repair rollback that ends a session is already parked for approval, not run. `Reverting` runs inside `Kernel::run` and is never deferred. A repair rollback submitted while another generation transaction is live (one waiting in `Built` counts, I6) is refused `busy` by the ledger, not held | one PR: `schedule` treats a diagnoser `Rollback` as a repair; the repair loop holds a generation repair while a generation transaction is live; the three acceptance cases |
+| P19 | was open at `47caca7` | `Core::context` sets `core_hash: Hash::ZERO`; the record exists (`nix/posture.nix` installs `/etc/planarian/core.sha256`, which `planarian-recovery` checks) but `planariad` never read it | filled from the record: `config::core_hash`, set by `main.rs` after `Core::start`; core test `the_state_carries_the_recorded_core_hash` |
+| C18 | was open at `47caca7` | no `SnapshotBackend` is wired in Phase A (the trait exists in `schema::backend`; nothing implements or calls it), so every `UserData` transaction meets the unsupported case; nothing records `NoSnapshot`. Step 6 sits between `Kernel::prepare` and the run, in `exec::submit`/`approve`; `schedule` is the point both reach | one PR, in the daemon's executor log (`LogRecord`) |
 
 ## lane-change-path (#10), reconciled 2026-11-02 at `47caca7`
 
@@ -204,12 +251,12 @@ declares wireplumber (lane-nix, #11).
 
 | Id | Status at `47caca7` | Evidence | Crosses lanes |
 | --- | --- | --- | --- |
-| C10 | open | `exec/src/derive.rs:46` folds `restart_disruption` with `max`; `Disruption`'s `Ord` (`schema/src/unit.rs:128`) ranks ConnectivityLoss over DataInterruption and DataInterruption over SessionLoss, so ConnectivityLoss + DataInterruption keeps only ConnectivityLoss and a seated user escapes the DataInterruption floor (§11) | yes: `DerivedFacts.disruption` is one `Disruption` in `schema/src/transition.rs:173` and in SPEC §5 (`pub disruption: Disruption`); read by `policy` (floors in `lib.rs` and the Verus `proofs.rs`), `daemon/src/render.rs`, `gym/src/metrics.rs`, `tray`, `txn` tests |
-| C19 | open | `touches_manifest` (`derive.rs:104`) compares `edges`, `sensitivity`, `restart_disruption`, `synonyms` and User probes of units present in both; not `desired`, `systemd_restart`, `startup_grace`, `runtime_repair`, `stops_are_faults`, added or removed units, nor `user_units` at all | no |
-| P21 | open | `gym/src/conformance.rs:20-21` says `cancel` and `unbind` are made by no fake-harness entry, and the matrix omits them; the "Journal fsync is durable" contract cannot fail because `MemStore::sync` (`txn/src/store.rs:167`) is a no-op and a drop loses nothing unsynced. The fake's `cancel` and `unbind` already honour `World::inject` (`fake/src/lib.rs:919`, `:1057`) | yes: `conformance.rs` is in `crates/gym`, `MemStore` in `crates/txn` |
-| R06 remainder | open | `run_batch_with` (`backends/linux/src/probe.rs:271`) maps a straggler to `ProbeResult::Timeout`; §10 says "recorded `Unknown` and abandoned" | yes: a new variant breaks the exhaustive match in `daemon/src/render.rs:99`, and `daemon/src/core.rs:1189`, `:1325` match `Timeout \| Error(_)` and must also take it |
+| C10 | was open at `47caca7` | `exec/src/derive.rs:46` folds `restart_disruption` with `max`; `Disruption`'s `Ord` (`schema/src/unit.rs:128`) ranks ConnectivityLoss over DataInterruption and DataInterruption over SessionLoss, so ConnectivityLoss + DataInterruption keeps only ConnectivityLoss and a seated user escapes the DataInterruption floor (§11) | yes: `DerivedFacts.disruption` is one `Disruption` in `schema/src/transition.rs:173` and in SPEC §5 (`pub disruption: Disruption`); read by `policy` (floors in `lib.rs` and the Verus `proofs.rs`), `daemon/src/render.rs`, `gym/src/metrics.rs`, `tray`, `txn` tests |
+| C19 | was open at `47caca7` | `touches_manifest` (`derive.rs:104`) compares `edges`, `sensitivity`, `restart_disruption`, `synonyms` and User probes of units present in both; not `desired`, `systemd_restart`, `startup_grace`, `runtime_repair`, `stops_are_faults`, added or removed units, nor `user_units` at all | no |
+| P21 | was open at `47caca7` | `gym/src/conformance.rs:20-21` says `cancel` and `unbind` are made by no fake-harness entry, and the matrix omits them; the "Journal fsync is durable" contract cannot fail because `MemStore::sync` (`txn/src/store.rs:167`) is a no-op and a drop loses nothing unsynced. The fake's `cancel` and `unbind` already honour `World::inject` (`fake/src/lib.rs:919`, `:1057`) | yes: `conformance.rs` is in `crates/gym`, `MemStore` in `crates/txn` |
+| R06 remainder | was open at `47caca7` | `run_batch_with` (`backends/linux/src/probe.rs:271`) maps a straggler to `ProbeResult::Timeout`; §10 says "recorded `Unknown` and abandoned" | yes: a new variant breaks the exhaustive match in `daemon/src/render.rs:99`, and `daemon/src/core.rs:1189`, `:1325` match `Timeout \| Error(_)` and must also take it |
 | P24 | decided | `share/canonical.json:81` keeps `wireplumber`; the declaration is lane-nix's (`nix/module.nix`) | lane-nix |
-| P10 remainder | open | `SideEffects::Measurement { per }` is read nowhere; the scheduler's `interval` (`state/src/lib.rs:174`) ignores it. §10 binds it to the cadence scheduler only; runs on request (`request`, `reprobe`, Checking's fresh assembler) are not rate-limited (reviewer, #18) | no |
+| P10 remainder | was open at `47caca7` | `SideEffects::Measurement { per }` is read nowhere; the scheduler's `interval` (`state/src/lib.rs:174`) ignores it. §10 binds it to the cadence scheduler only; runs on request (`request`, `reprobe`, Checking's fresh assembler) are not rate-limited (reviewer, #18) | no |
 
 ## lane-nix: P24, 2 Nov
 
@@ -342,7 +389,7 @@ the coordinator decides whether it stays there):
   `budget_steady_while_foreground`. Both shown to bite: added to
   `quiet-repair-not-deferred` (a repair that is not deferred), both fail.
 
-Open, for the owner: under §11, a diagnoser-proposed change with
+Open, for the owner (decided in #22, 2 Nov; the later table shows how): under §11, a diagnoser-proposed change with
 ConnectivityLoss is AskFirst ("a `SetRuntimeOption` Wi-Fi change proposed by
 the diagnoser ... ask"), and §12f says the floors apply to a repair rollback.
 A Rollback that restarts NetworkManager is ConnectivityLoss (§11's own gym
@@ -486,7 +533,7 @@ Reconciled at `f7d90e7` against the failed `vm-netwatch` job in run 41741215668,
 
 Reconciled the formatted WireGuard head `d589c341` with namespace tracking at `3bdba7c5` on #68 (the repaired #70 restack). An interface rename must also rename each configuring unit's persisted WireGuard binding; its current endpoint set and both invocation histories keep their identity. The full-state final-name oracle now includes those bindings, a generated snapshot/reattach property checks changed peers under the new name, and a binding-only partial-rename mutant is rejected. VM (s) renames the real WireGuard device, changes a peer under its new name, verifies the saved binding and current endpoints directly, then renames it back. N22 records this integration regression; interrupted dumps use N21, leaving #70's N17 cache row intact.
 
-B-27 remains open: bindings accumulate and survive netwatch restart through `.state`. Neither another configuring request nor restarting the watcher clears an old same-name binding. The documented mitigation now requires reboot or an actual reset of the saved binding. This corrects the accepted limitation without changing its semantics. Opens no path (rule 18); the documentation and VM wiring need no separate property beyond the identity fold properties (rule 23). Final stacked-head Rust/Nix and VM execution remain pending CI.
+B-27 remained open at this head (closed by #83 since): bindings accumulate and survive netwatch restart through `.state`. Neither another configuring request nor restarting the watcher clears an old same-name binding. The documented mitigation now requires reboot or an actual reset of the saved binding. This corrects the accepted limitation without changing its semantics. Opens no path (rule 18); the documentation and VM wiring need no separate property beyond the identity fold properties (rule 23). Final stacked-head Rust/Nix and VM execution remain pending CI.
 
 
 ## lane-change-path: DNS/proxy loop integration (#74 readiness), 4 Nov
