@@ -7,7 +7,7 @@ use crate::sim::{dur, unit};
 use planarian_exec::Submitted;
 use planarian_ipc::Response;
 use planarian_schema::*;
-use planarian_txn::ledger::{Entry, Record};
+use planarian_txn::ledger::{Entry, Ledger, Record};
 use planarian_txn::machine::tag;
 use std::collections::{BTreeMap, BTreeSet};
 use toml::Value as T;
@@ -105,6 +105,16 @@ pub fn same_unit(spec: &UnitId, seen: &UnitId) -> bool {
             && spec.kind == seen.kind
             && spec.name == seen.name
             && matches!(seen.scope, Scope::User { session: Some(_), .. }))
+}
+
+/// Whether a transaction has passed through journal state `state` (and, when
+/// given, is of that transition kind: `Rollback`, `ApplyChange`, ...). Both
+/// harnesses wait on it, so a `wait for = { journal, transition }` means the
+/// same on each.
+pub fn journal_reached_in(l: &Ledger, state: &str, transition: Option<&str>) -> bool {
+    let kind = |t: &Transition| transition.is_none_or(|k| format!("{t:?}").starts_with(k));
+    l.live.values().any(|t| kind(&t.txn.transition) && t.path.iter().any(|p| p == state))
+        || l.terminal.values().any(|t| kind(&t.transition) && t.path.iter().any(|p| p == state))
 }
 
 fn subsequence(path: &[String], want: &[String]) -> bool {
@@ -782,6 +792,14 @@ pub fn judge(e: &Evidence, post: &T) -> Verdict {
                             && notices.contains("take that as intended"),
                         "Undo" => notices.contains("To start it again: planarian release"),
                         "alarm" => e.notices.iter().any(|n| n.starts_with("ALARM: ")),
+                        // §10: a boot-only candidate admitted at boot is confirmed at
+                        // the 10-minute checkpoint; with its canonical probes failing
+                        // the daemon says the generation that booted "was not
+                        // confirmed". Tied to the entry's candidate generation, so
+                        // another generation's notice cannot satisfy it.
+                        "NotBootConfirmed" => e
+                            .candidate
+                            .is_some_and(|g| e.notices.iter().any(|n| n.contains(&format!("generation {} was not confirmed", g.0)))),
                         "BudgetUnsatisfiable" => notices.contains("BudgetUnsatisfiable"),
                         _ => {
                             v.unchecked.push(format!("reports.{r}"));
