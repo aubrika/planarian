@@ -1904,20 +1904,25 @@ pub fn main(args: &[String], entries: &[T]) -> i32 {
 mod tests {
     use super::*;
 
-    /// A user unit is reached through a `systemctl --user --machine=` that is
-    /// bounded (a stalled user bus must fail the step, not hold the entry); a
-    /// system unit's `systemctl` is plain.
+    /// A step's `systemctl` that fails fails the step, so an entry cannot pass
+    /// on a unit its fault never touched: `timeout` ending it says so (exit 124,
+    /// or 137 when the command ignores the TERM and the kill ends it), any other
+    /// failure has its own message.
     #[test]
     fn a_step_command_that_timeout_ended_fails_the_step() {
-        // `timeout` ends it (exit 124): the fault was not injected.
         let e = sh_bounded("timeout --kill-after=1 1 sleep 5", "kill_unit").unwrap_err();
         assert!(e.contains("kill_unit") && e.contains("timed out"), "{e}");
-        // Any other failure fails the step too, with its own message.
+        // The TERM ignored: `timeout` kills it, and the status is 137.
+        let e = sh_bounded("timeout --kill-after=1 1 sh -c \"trap '' TERM; sleep 5\"", "kill_unit").unwrap_err();
+        assert!(e.contains("kill_unit") && e.contains("timed out"), "{e}");
         let e = sh_bounded("exit 1", "kill_unit").unwrap_err();
         assert!(e.contains("kill_unit") && !e.contains("timed out"), "{e}");
         assert!(sh_bounded("true", "kill_unit").is_ok());
     }
 
+    /// A user unit is reached through a `systemctl --user --machine=` that is
+    /// bounded (a stalled user bus must fail the step, not hold the entry); a
+    /// system unit's `systemctl` is plain.
     #[test]
     fn a_user_unit_is_reached_through_a_bounded_systemctl() {
         let (ctl, name) = unit_cmd(&unit("service@1000:pipewire"));
