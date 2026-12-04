@@ -250,6 +250,13 @@ pub struct World {
     pub observe_fails: BTreeSet<UnitId>,
     /// How many times each unit was observed (`observe`).
     pub observe_counts: BTreeMap<UnitId, u64>,
+    /// How many times each unit's systemd restart count was asked for (`auto_restarts`), a
+    /// `systemctl` process each on the real backend.
+    pub auto_restarts_asked: BTreeMap<UnitId, u64>,
+    /// How many commands asked for restart counts (`auto_restarts_many` is one).
+    pub auto_restarts_commands: u64,
+    /// Units whose restart count cannot be read (`auto_restarts` and `auto_restarts_many` give `None`).
+    pub auto_restarts_fails: BTreeSet<UnitId>,
     /// Units that receive the signal just after their next `observe` or
     /// `observe_many` has answered: the read shows what it was, and the
     /// world changes before the daemon acts on it, as when a tick's probes
@@ -943,7 +950,28 @@ impl UnitBackend for Fake {
     }
 
     fn auto_restarts(&self, id: &UnitId) -> Option<u32> {
-        self.w().units.get(&World::key(id)).map(|s| s.auto_restarts)
+        let mut w = self.w();
+        w.auto_restarts_commands += 1;
+        *w.auto_restarts_asked.entry(id.clone()).or_default() += 1;
+        if w.auto_restarts_fails.contains(id) {
+            return None;
+        }
+        w.units.get(&World::key(id)).map(|s| s.auto_restarts)
+    }
+
+    fn auto_restarts_many(&self, ids: &[UnitId]) -> Vec<Option<u32>> {
+        // One command for all of them.
+        let mut w = self.w();
+        w.auto_restarts_commands += 1;
+        ids.iter()
+            .map(|id| {
+                *w.auto_restarts_asked.entry(id.clone()).or_default() += 1;
+                if w.auto_restarts_fails.contains(id) {
+                    return None;
+                }
+                w.units.get(&World::key(id)).map(|s| s.auto_restarts)
+            })
+            .collect()
     }
 
     fn foreign_units(&self) -> Vec<String> {

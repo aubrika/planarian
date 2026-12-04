@@ -1849,16 +1849,34 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
         let host_held = self.b.units().held();
         let mut tried_hold = false;
         let in_switch = self.in_switch_window(now);
+        // Restart counts of the Security services, asked in one command and
+        // not for hold units: a `systemctl` process each, every tick, for
+        // every network tool instance there is, broke the idle budget (SPEC
+        // §21, D27).
+        let counted: Vec<UnitId> = defs
+            .iter()
+            .filter(|(u, d)| {
+                d.sensitivity.contains(Sensitivity::Security)
+                    && d.id.kind == UnitKind::Service
+                    && crate::hold::held_by(u).is_none()
+            })
+            .map(|(u, _)| u.clone())
+            .collect();
+        let counts: BTreeMap<UnitId, Option<u32>> = if counted.is_empty() {
+            BTreeMap::new()
+        } else {
+            let asked = self.b.units().auto_restarts_many(&counted);
+            counted.into_iter().zip(asked).collect()
+        };
         for (u, def) in defs {
             let st = s.status(u, defs);
             // A Security unit killed by a termination signal that systemd
             // restarted between two ticks: Planarian never saw it down, but
             // it was still stopped outside Planarian (§11). Alarmed; systemd
-            // has already restored it.
-            if def.sensitivity.contains(Sensitivity::Security)
-                && def.id.kind == UnitKind::Service
-                && let Some(n) = self.b.units().auto_restarts(u)
-            {
+            // has already restored it. (`counts`: the Security services but
+            // not their hold units, Planarian's own oneshots, which systemd
+            // never restarts.)
+            if let Some(Some(n)) = counts.get(u).copied() {
                 let before = self.prev_auto_restarts.insert(u.clone(), n);
                 // (Once systemd has restarted it, ExecMain* describe the new
                 // process, so how the old one ended is no longer visible.)

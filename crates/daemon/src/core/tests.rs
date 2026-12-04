@@ -4278,6 +4278,126 @@ mod unmanaged_tools {
         r.core.notices.iter().filter(|n| n.as_str() == text).count()
     }
 
+    /// The invisibility budget (SPEC §21, bench run 45181133447: 3.5% of a
+    /// core where the budget is 0.5%): every unmanaged tool instance has a
+    /// hold unit in the tick's defs, a Security Service the residue rule asked
+    /// systemd's restart count of, a `systemctl` process each, every tick. The
+    /// processes a tick spawns for restart counts do not grow with the number
+    /// of unmanaged tools (one command a tick), and none asks about a hold unit.
+    #[test]
+    fn restart_counts_are_not_asked_of_hold_units() {
+        use planarian_fake::UnitSim;
+        let asked = |instances: usize| {
+            let store = MemStore::new(8 << 20);
+            let fake = gym_world(store.clone());
+            {
+                let mut w = fake.w();
+                for g in w.gens.values_mut() {
+                    g.eval.network_tools.insert("modprobe@".to_string());
+                    // Several Security services, so one command for all of
+                    // them differs from one each.
+                    for name in ["gym-web", "gym-syncd"] {
+                        if let Some(d) = g.eval.units.get_mut(&UnitId::service(name)) {
+                            d.sensitivity.security = true;
+                        }
+                    }
+                }
+                for name in ["gym-web", "gym-syncd"] {
+                    if let Some(d) = w.base_units.get_mut(&UnitId::service(name)) {
+                        d.sensitivity.security = true;
+                    }
+                }
+                let now = w.now;
+                for i in 0..instances {
+                    w.units.insert(UnitId::service(&format!("modprobe@m{i}")), UnitSim::active(now));
+                }
+                w.alive.insert(100);
+            }
+            let mut j = Journal::open(store).unwrap();
+            j.append(fake.w().now, Record::KnownGood(GenerationId(1))).unwrap();
+            let core = Core::start(j, fake.clone(), OwnerId::Daemon { pid: 100, boot_id: Hash::ZERO }, config());
+            let mut r = Rig { fake, core };
+            r.ticks(3);
+            assert_eq!(r.core.unmanaged.len(), instances, "every instance is an unmanaged tool");
+            {
+                let mut w = r.fake.w();
+                w.auto_restarts_asked.clear();
+                w.auto_restarts_commands = 0;
+                w.observe_counts.clear();
+                w.observe_many_calls = 0;
+            }
+            r.ticks(10);
+            let (asked, commands, observes, many) = {
+                let w = r.fake.w();
+                (
+                    w.auto_restarts_asked.clone(),
+                    w.auto_restarts_commands,
+                    w.observe_counts.values().sum::<u64>(),
+                    w.observe_many_calls,
+                )
+            };
+            drop(r);
+            // One command a tick, however many units it asks about.
+            assert_eq!(commands, 10, "{instances} instances: commands for restart counts");
+            (asked, observes, many)
+        };
+        let (base, _, _) = asked(0);
+        assert!(base.len() >= 3, "several Security services are asked: {base:?}");
+        // What a tick spawns per unmanaged instance is capped by the
+        // rotation: past 8 instances, per-unit observes and `observe_many`
+        // commands are flat (at most one command a tick here), whatever the
+        // count (prop-auditor, #106: the class of this regression).
+        let (_, observes_8, many_8) = asked(8);
+        assert!(many_8 <= 10, "at most one observe_many a tick: {many_8} in 10");
+        for n in [1usize, 8, 40, 100] {
+            let (got, observes, many) = asked(n);
+            if n >= 8 {
+                assert_eq!(observes, observes_8, "{n} instances: per-unit observes grew past the 8-instance figure");
+                assert_eq!(many, many_8, "{n} instances: observe_many commands grew past the 8-instance figure");
+            }
+            assert!(
+                got.keys().all(|u| crate::hold::held_by(u).is_none()),
+                "{n} instances: asked of a hold unit: {:?}",
+                got.keys().filter(|u| crate::hold::held_by(u).is_some()).take(3).collect::<Vec<_>>()
+            );
+            assert_eq!(got, base, "{n} unmanaged instances change the restart counts asked per tick");
+        }
+    }
+
+    /// A restart count that cannot be read is not a count of zero: the last
+    /// good count stands, so the next good read of the same number is not
+    /// "systemd started it again" (prop-auditor, #106: reading None as 0
+    /// passed every test, and raised that alarm on the read after a failed
+    /// one).
+    #[test]
+    fn a_failed_restart_count_read_is_not_a_zero() {
+        let sshd = UnitId::service("sshd");
+        let alarm = |r: &Rig| {
+            r.core.notices.iter().filter(|n| n.contains("ended outside Planarian") && n.contains("sshd")).count()
+        };
+        let mut r = Rig::new();
+        r.fake.w().units.get_mut(&sshd).unwrap().auto_restarts = 3;
+        r.ticks(2);
+        assert_eq!(r.core.prev_auto_restarts.get(&sshd), Some(&3));
+        assert_eq!(alarm(&r), 0, "{:?}", r.core.notices);
+        // One failed read, then the same count again: nothing happened.
+        r.fake.w().auto_restarts_fails.insert(sshd.clone());
+        r.ticks(2);
+        assert_eq!(r.core.prev_auto_restarts.get(&sshd), Some(&3), "a failed read changed the last count");
+        r.fake.w().auto_restarts_fails.remove(&sshd);
+        r.ticks(2);
+        assert_eq!(alarm(&r), 0, "a spurious alarm after a failed read: {:?}", r.core.notices);
+        // A real rise is still the alarm, once, failed read or not.
+        r.fake.w().auto_restarts_fails.insert(sshd.clone());
+        r.fake.w().units.get_mut(&sshd).unwrap().auto_restarts = 4;
+        r.ticks(2);
+        assert_eq!(alarm(&r), 0, "an unread count alarmed");
+        r.fake.w().auto_restarts_fails.remove(&sshd);
+        r.ticks(2);
+        assert_eq!(alarm(&r), 1, "{:?}", r.core.notices);
+        assert_eq!(r.core.prev_auto_restarts.get(&sshd), Some(&4));
+    }
+
     /// A protecting unmanaged tool that stops is held and alarmed once, in the
     /// spec's words; it is never restarted, never an incident, never an
     /// inferred override.

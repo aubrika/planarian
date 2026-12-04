@@ -100,6 +100,41 @@ pub fn observe_many_args(names: &[String]) -> Vec<String> {
     args
 }
 
+/// The arguments of the one `systemctl show` that `auto_restarts_many` runs
+/// (names after `--`, as for `observe_many`).
+pub fn auto_restarts_args(names: &[String]) -> Vec<String> {
+    let mut args = vec!["show".to_string(), "--property=Id,Names,NRestarts".to_string(), "--".to_string()];
+    args.extend(names.iter().cloned());
+    args
+}
+
+/// `auto_restarts_many` from the command's result. systemd reports a unit's
+/// primary name as `Id` and its aliases only in `Names`, so a block answers
+/// for a requested name that is its `Id` or any of its `Names`. A name that
+/// no block answers for, or more than one block does, a failed command, or a
+/// count that is not a number is `None` for that unit, as `auto_restarts`
+/// gives for it alone.
+pub fn auto_restarts_from(names: &[String], ok: bool, stdout: &str) -> Vec<Option<u32>> {
+    if !ok {
+        return names.iter().map(|_| None).collect();
+    }
+    let blocks: Vec<BTreeMap<String, String>> =
+        stdout.split("\n\n").map(str::trim).filter(|b| !b.is_empty()).map(parse_show).collect();
+    names
+        .iter()
+        .map(|n| {
+            let mut answering = blocks.iter().filter(|b| {
+                b.get("Id").is_some_and(|id| id == n)
+                    || b.get("Names").is_some_and(|ns| ns.split_whitespace().any(|x| x == n))
+            });
+            match (answering.next(), answering.next()) {
+                (Some(b), None) => b.get("NRestarts").and_then(|c| c.trim().parse().ok()),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// `observe_many` from the command's result: a failed command or a timeout
 /// is an error for every unit; otherwise each as `observe` and `ended_by`
 /// would give it (how it ended only for a unit that is not running).
@@ -272,6 +307,18 @@ impl UnitBackend for Systemd {
     fn auto_restarts(&self, id: &UnitId) -> Option<u32> {
         let o = self.ctl(&id.scope, &["show", "--property=NRestarts", "--value", &unit_name(id)], QUERY_TIMEOUT);
         o.ok().then(|| o.stdout.trim().parse().ok()).flatten()
+    }
+
+    fn auto_restarts_many(&self, ids: &[UnitId]) -> Vec<Option<u32>> {
+        // One command for system units; a user manager's units one at a time.
+        if ids.is_empty() || ids.iter().any(|u| u.scope != Scope::System) {
+            return ids.iter().map(|u| self.auto_restarts(u)).collect();
+        }
+        let names: Vec<String> = ids.iter().map(unit_name).collect();
+        let args = auto_restarts_args(&names);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let o = self.ctl(&Scope::System, &args, QUERY_TIMEOUT);
+        auto_restarts_from(&names, o.ok(), &o.stdout)
     }
 
     fn queued_jobs(&self) -> Result<Vec<JobId>, Outcome> {
@@ -606,6 +653,61 @@ ExecMainStatus=0
             proptest::prop_assert_eq!(&args[..3], &["show".to_string(), args[1].clone(), "--".to_string()]);
             proptest::prop_assert_eq!(&args[3..], &raw[..]);
         });
+    }
+
+    /// `auto_restarts_many`: one `systemctl show` for all the names, after
+    /// `--`; each unit's count is what `auto_restarts` alone gives (its
+    /// number), matched on `Id` or on any of `Names` (an alias is no `Id`),
+    /// and a failed command, a missing block, two answering blocks or a count
+    /// that is not a number is `None` for that unit.
+    #[test]
+    fn restart_counts_are_read_in_one_command_and_never_guessed() {
+        let ns = names(&["-x.service", "a.service", "b.service", "c.service"]);
+        let args = auto_restarts_args(&ns);
+        assert_eq!(&args[..3], &["show", "--property=Id,Names,NRestarts", "--"]);
+        assert_eq!(&args[3..], &ns[..]);
+        let text = "Id=b.service\nNames=b.service\nNRestarts=2\n\nId=a.service\nNames=a.service\nNRestarts=0\n\nId=c.service\nNames=c.service\nNRestarts=\n";
+        // Matched by Id, in the names' order; the name with no block, and the
+        // empty count, are None.
+        assert_eq!(auto_restarts_from(&ns, true, text), vec![None, Some(0), Some(2), None]);
+        assert_eq!(auto_restarts_from(&ns, false, text), vec![None; 4]);
+        assert_eq!(auto_restarts_from(&[], true, ""), Vec::<Option<u32>>::new());
+        // Two blocks for one name are an error for that name, not the first.
+        let twice = "Id=a.service\nNames=a.service\nNRestarts=1\n\nId=a.service\nNames=a.service\nNRestarts=5\n";
+        assert_eq!(auto_restarts_from(&names(&["a.service"]), true, twice), vec![None]);
+    }
+
+    /// An alias answers with its unit's count (the per-unit call does), where
+    /// the batch once gave None for it and lost the §11 alarm: `Id` is the
+    /// primary name, an alias is only in `Names`. A name matching nothing is
+    /// still None, and a name two different units claim is None.
+    #[test]
+    fn a_restart_count_is_found_by_an_alias_too() {
+        let text = "Id=sshd.service\nNames=sshd.service ssh.service\nNRestarts=3\n\nId=nginx.service\nNames=nginx.service\nNRestarts=1\n";
+        let ns = names(&["ssh.service", "sshd.service", "nginx.service", "nosuch.service"]);
+        assert_eq!(auto_restarts_from(&ns, true, text), vec![Some(3), Some(3), Some(1), None]);
+        // An alias that is another block's Id too is ambiguous, never a guess.
+        let clash =
+            "Id=a.service\nNames=a.service b.service\nNRestarts=1\n\nId=b.service\nNames=b.service\nNRestarts=9\n";
+        assert_eq!(auto_restarts_from(&names(&["a.service", "b.service"]), true, clash), vec![Some(1), None]);
+    }
+
+    /// A name is matched whole: a name that is a substring of another unit's
+    /// `Id` or alias (`a.service` in `ba.service`) is not answered by that
+    /// unit's block, and a requested name that contains another unit's `Id` is
+    /// not either (prop-auditor, #106).
+    #[test]
+    fn a_restart_count_is_matched_on_the_whole_name() {
+        let text =
+            "Id=a.service\nNames=a.service\nNRestarts=1\n\nId=ba.service\nNames=ba.service ca.service\nNRestarts=7\n";
+        let ns = names(&["a.service", "ba.service", "ca.service", "a", "ra.service"]);
+        assert_eq!(auto_restarts_from(&ns, true, text), vec![Some(1), Some(7), Some(7), None, None]);
+        // A name only another block's longer name contains is not answered.
+        let only_long = "Id=ba.service\nNames=ba.service\nNRestarts=7\n";
+        assert_eq!(auto_restarts_from(&names(&["a.service"]), true, only_long), vec![None]);
+        // A requested name that contains a block's Id is not that block's.
+        let short = "Id=a.service\nNames=a.service\nNRestarts=1\n";
+        assert_eq!(auto_restarts_from(&names(&["ba.service"]), true, short), vec![None]);
     }
 
     #[test]
