@@ -6,7 +6,7 @@
 #   view <n>                             the PR (state, head, draft, mergeable)
 #   comments <n>                         its conversation and review comments
 #   checks <n>                           check runs on its head commit
-# Never merges, approves, undrafts, closes or retargets.
+# Never merges, approves, undrafts, closes or retargets. Body files live in /tmp/lane-pr/.
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
 R=repos/aubrika/planarian

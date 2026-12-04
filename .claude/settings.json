@@ -1,9 +1,9 @@
 {
   "permissions": {
     "allow": [
-      "Bash(tools/lane/push.sh *)",
-      "Bash(tools/lane/pr.sh *)",
-      "Bash(tools/lane/check.sh *)"
+      "Bash(/home/user/planarian/tools/lane/push.sh *)",
+      "Bash(/home/user/planarian/tools/lane/pr.sh *)",
+      "Bash(/home/user/planarian/tools/lane/check.sh *)"
     ],
     "deny": [
       "Bash(git push *--force*)",
@@ -12,8 +12,12 @@
       "Bash(git push * -f)"
     ],
     "ask": [
-      "Edit(tools/lane/**)",
-      "Edit(.claude/**)"
+      "Edit(/tools/lane/**)",
+      "Edit(/.claude/**)",
+      "Edit(/rust-toolchain*)",
+      "Edit(/.cargo/**)",
+      "Edit(/nix/tests/boundaries*.sh)",
+      "Edit(/crates/gym/demo.sh)"
     ]
   }
 }

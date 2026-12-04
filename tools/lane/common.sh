@@ -21,13 +21,13 @@ pr_number() { [[ $1 =~ ^[1-9][0-9]{0,5}$ ]] || die "not a PR number: $1"; }
 
 crate() { [[ $1 =~ ^planarian-[a-z0-9]+(-[a-z0-9]+)*$ ]] || die "not a planarian-* crate: $1"; }
 
-# A body file must be a regular file under /tmp or the working tree, and small.
+# A body file must be a regular file in /tmp/lane-pr/ (write it there first),
+# and small: nothing else on disk can be posted to GitHub through pr.sh.
 body_file() {
   local p
   p=$(realpath -e -- "$1" 2>/dev/null) || die "no such file: $1"
   [[ -f $p && ! -L $1 ]] || die "not a regular file: $1"
-  case $p in /tmp/*|"$repo_root"/*) ;; *) die "body file must be under /tmp or the repo: $1";; esac
-  case $p in "$repo_root"/.git/*) die "body file inside .git: $1";; esac
+  case $p in /tmp/lane-pr/*) ;; *) die "body file must be in /tmp/lane-pr/: $1";; esac
   (( $(stat -c %s -- "$p") <= 65536 )) || die "body file over 64 KiB: $1"
   printf '%s\n' "$p"
 }
