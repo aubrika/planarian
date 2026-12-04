@@ -110,6 +110,12 @@ pub trait UnitBackend {
     fn auto_restarts(&self, _id: &UnitId) -> Option<u32> {
         None
     }
+    /// `auto_restarts` for many units, in `ids`' order: one command where the
+    /// backend can (the default asks one unit at a time). Each answer is what
+    /// `auto_restarts` gives for that unit alone.
+    fn auto_restarts_many(&self, ids: &[UnitId]) -> Vec<Option<u32>> {
+        ids.iter().map(|u| self.auto_restarts(u)).collect()
+    }
     /// Every job systemd has queued or is running (stop, start, restart,
     /// reload), not only Planarian's own. Used to tell when a switch outside
     /// Planarian has finished. A backend that cannot say, or whose query fails,
