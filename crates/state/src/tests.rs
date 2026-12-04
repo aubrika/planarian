@@ -384,3 +384,229 @@ fn a_reobserve_runs_a_measurement_probe_only_once_its_per_has_passed() {
     let s = tick(&fake, &mut a).0;
     assert_eq!(at(&s), fake.w().now, "a re-observe past per did not run it");
 }
+
+/// A tick asks systemd about the manifest's units in one command, not one each
+/// (a process per unit per tick was the idle budget's, SPEC §21), and what it
+/// finds is what asking each alone finds. A unit whose answer cannot be read is
+/// Unknown for that unit alone, never guessed (rule 21).
+#[test]
+fn a_tick_asks_systemd_about_all_the_units_in_one_command() {
+    let (fake, mut a) = rig();
+    tick(&fake, &mut a);
+    let alone = {
+        let (s, defs) = tick(&fake, &mut a);
+        defs.keys().map(|u| (u.clone(), s.units[u].0.clone())).collect::<std::collections::BTreeMap<_, _>>()
+    };
+    {
+        let mut w = fake.w();
+        w.observe_single_calls = 0;
+        w.observe_many_calls = 0;
+        w.observe_counts.clear();
+    }
+    let (s, defs) = tick(&fake, &mut a);
+    let (single, many, asked) = {
+        let w = fake.w();
+        (w.observe_single_calls, w.observe_many_calls, w.observe_counts.values().sum::<u64>())
+    };
+    assert_eq!(single, 0, "no unit is asked alone");
+    assert_eq!(many, 1, "one command for the system units");
+    assert!(asked >= 2, "and it covers several units: {asked}");
+    for (u, o) in &alone {
+        assert_eq!(&s.units[u].0, o, "{u}: batched reads what asking alone reads");
+    }
+    // One unit's answer cannot be read: Unknown for it, the others as before.
+    let web = UnitId::service("gym-web");
+    fake.w().observe_fails.insert(web.clone());
+    let (s, _) = tick(&fake, &mut a);
+    assert!(matches!(s.units[&web].0, Observed::Unknown { .. }), "{:?}", s.units[&web].0);
+    for (u, o) in alone.iter().filter(|(u, _)| **u != web) {
+        assert_eq!(&s.units[u].0, o, "{u} is unaffected");
+    }
+    assert!(defs.contains_key(&web));
+}
+
+/// A tick lists logind's sessions once (`loginctl list-sessions` is a process
+/// each; `foreground` listed them again): the foreground check works on the
+/// sessions the tick has.
+#[test]
+fn a_tick_lists_the_sessions_once() {
+    let (fake, mut a) = rig();
+    tick(&fake, &mut a);
+    fake.w().session_lists = 0;
+    for _ in 0..5 {
+        tick(&fake, &mut a);
+    }
+    assert_eq!(fake.w().session_lists, 5, "one listing a tick");
+    // The foreground check still sees a live session's foreground work.
+    fake.w().sessions.push(SessionInfo {
+        id: "c1".into(),
+        uid: 1000,
+        class: "user".into(),
+        seat: Some("seat0".into()),
+        remote: false,
+        active: true,
+        idle: false,
+        created: Timestamp(0),
+    });
+    fake.w().foreground.insert("c1".into());
+    let (s, _) = tick(&fake, &mut a);
+    assert!(s.conditions.contains(&Condition::Foreground { session: "c1".into() }), "{:?}", s.conditions);
+}
+
+/// One unit that makes the batched `systemctl show` fail (a name it cannot
+/// handle, a hang) must not blind the manifest: each unit is asked alone that
+/// tick, so only the offender stays Unknown; the next tick tries the batch
+/// again. The fallback is bounded: a hung systemd costs the tick the budget,
+/// not a timeout per unit.
+#[test]
+fn a_failing_batch_falls_back_to_asking_each_unit_alone() {
+    let (fake, mut a) = rig();
+    tick(&fake, &mut a);
+    let (s0, defs) = tick(&fake, &mut a);
+    let web = UnitId::service("gym-web");
+    fake.w().batch_poison.insert(web.clone());
+    {
+        let mut w = fake.w();
+        w.observe_single_calls = 0;
+        w.observe_many_calls = 0;
+    }
+    let (s, _) = tick(&fake, &mut a);
+    assert!(matches!(s.units[&web].0, Observed::Unknown { .. }), "the offender is Unknown: {:?}", s.units[&web].0);
+    for u in defs.keys().filter(|u| **u != web && u.scope == Scope::System && u.kind == UnitKind::Service) {
+        assert_eq!(s.units[u].0, s0.units[u].0, "{u} keeps its real state");
+    }
+    let (single, many) = {
+        let w = fake.w();
+        (w.observe_single_calls, w.observe_many_calls)
+    };
+    assert_eq!(many, 1, "the batch is tried first");
+    assert!(single >= 2, "then each unit alone: {single}");
+    // The cause gone, the next tick is the one command again.
+    fake.w().batch_poison.clear();
+    {
+        let mut w = fake.w();
+        w.observe_single_calls = 0;
+        w.observe_many_calls = 0;
+    }
+    let (s, _) = tick(&fake, &mut a);
+    let (single, many) = {
+        let w = fake.w();
+        (w.observe_single_calls, w.observe_many_calls)
+    };
+    assert_eq!((single, many), (0, 1), "back to one command");
+    assert_eq!(s.units[&web].0, s0.units[&web].0);
+}
+
+#[test]
+fn the_fallback_after_a_failing_batch_is_bounded() {
+    let (fake, mut a) = rig();
+    tick(&fake, &mut a);
+    tick(&fake, &mut a);
+    fake.w().batch_poison.insert(UnitId::service("gym-web"));
+    {
+        let mut w = fake.w();
+        w.observe_single_calls = 0;
+        // Every systemd command takes 3 s (a hung systemd), as a timeout would.
+        w.command_cost = Millis::secs(3);
+    }
+    let (s, defs) = tick(&fake, &mut a);
+    let single = fake.w().observe_single_calls;
+    let units = defs.keys().filter(|u| u.scope == Scope::System && u.kind == UnitKind::Service).count() as u64;
+    assert!(units > 4);
+    assert!(single <= 3, "asked alone only while the budget lasts: {single} of {units}");
+    // The ones not reached are Unknown, never guessed.
+    assert!(
+        defs.keys()
+            .filter(|u| u.scope == Scope::System && u.kind == UnitKind::Service)
+            .any(|u| matches!(s.units[u].0, Observed::Unknown { .. })),
+        "units not reached stay Unknown"
+    );
+}
+
+/// A user manager's units are asked one at a time, and only they: the real
+/// `observe_many` asks one by one for its whole list if any unit in it is not
+/// a system unit, so the partition keeps the system units in one command
+/// (the idle budget again, SPEC §21).
+#[test]
+fn a_user_unit_is_asked_alone_and_no_system_unit_is() {
+    let (fake, mut a) = rig();
+    fake.w().sessions.push(SessionInfo {
+        id: "c1".into(),
+        uid: 1000,
+        class: "user".into(),
+        seat: Some("seat0".into()),
+        remote: false,
+        active: true,
+        idle: false,
+        created: Timestamp(0),
+    });
+    tick(&fake, &mut a);
+    {
+        let mut w = fake.w();
+        w.observe_single_calls = 0;
+        w.observe_many_calls = 0;
+        w.observe_single_ids.clear();
+    }
+    let (_, defs) = tick(&fake, &mut a);
+    let user: Vec<UnitId> = defs
+        .keys()
+        .filter(|u| matches!(u.scope, Scope::User { .. }) && u.name != "graphical-session")
+        .cloned()
+        .collect();
+    assert!(!user.is_empty(), "the manifest has user units for the session: {:?}", defs.keys().collect::<Vec<_>>());
+    let (many, single, ids) = {
+        let w = fake.w();
+        (w.observe_many_calls, w.observe_single_calls, w.observe_single_ids.clone())
+    };
+    assert_eq!(many, 1, "the system units are one command");
+    assert!(single >= 1, "the user units are asked alone: {ids:?}");
+    assert!(ids.iter().all(|u| matches!(u.scope, Scope::User { .. })), "a system unit was asked alone: {ids:?}");
+    // The user units that are not session targets are each asked once (the
+    // target is asked for its readiness as well, as before).
+    for u in user.iter().filter(|u| u.kind == UnitKind::Service) {
+        assert_eq!(ids.iter().filter(|x| *x == u).count(), 1, "{u} asked once: {ids:?}");
+    }
+}
+
+/// The fallback's budget is spent when it is reached, not after: with each
+/// command taking 2.5 s, exactly two units are asked alone (5 s used), not a
+/// third.
+#[test]
+fn the_fallback_stops_when_its_budget_is_spent() {
+    let (fake, mut a) = rig();
+    tick(&fake, &mut a);
+    tick(&fake, &mut a);
+    fake.w().batch_poison.insert(UnitId::service("gym-web"));
+    {
+        let mut w = fake.w();
+        w.observe_single_calls = 0;
+        w.command_cost = Millis(2_500);
+    }
+    tick(&fake, &mut a);
+    assert_eq!(fake.w().observe_single_calls, 2, "5 s of 2.5 s commands is the whole budget");
+}
+
+/// One system unit whose batch fails is not asked again alone: the single
+/// command it would be asked is the one that just failed.
+#[test]
+fn a_single_failing_unit_is_not_asked_a_second_time() {
+    let fake = gym_world(MemStore::new(1 << 20));
+    let mut units = fixtures::gym_units();
+    let web = UnitId::service("gym-web");
+    units.retain(|u, _| *u == web);
+    let mut a = Assembler::new(Manifest { units, user_units: vec![] }, fixtures::canonical());
+    tick(&fake, &mut a);
+    {
+        let mut w = fake.w();
+        w.batch_poison.insert(web.clone());
+        w.observe_single_calls = 0;
+        w.observe_many_calls = 0;
+    }
+    let (s, _) = tick(&fake, &mut a);
+    assert!(matches!(s.units[&web].0, Observed::Unknown { .. }), "{:?}", s.units[&web].0);
+    let (single, many) = {
+        let w = fake.w();
+        (w.observe_single_calls, w.observe_many_calls)
+    };
+    assert_eq!((single, many), (0, 1), "the one unit is asked once, in the batch");
+}

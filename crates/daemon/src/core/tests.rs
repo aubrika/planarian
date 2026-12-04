@@ -3017,6 +3017,481 @@ fn the_read_before_a_lift_is_charged_to_the_hold_budget() {
     }
 }
 
+/// vm-netsec on #109 (job 144755773931): the tick read a tool as stopped, then
+/// it was released and started before the hold step (the override gone, the
+/// unit up): "stopped outside Planarian", a daemon hold and an ALARM for a
+/// running unit. The hold step asks again before it applies a hold of its own
+/// for a stopped unit: one that is up now is let off, with no hold and no
+/// alarm; one that is still down, or whose answer cannot be read, is held
+/// (fail closed).
+#[test]
+fn a_tool_that_started_after_the_tick_read_it_is_not_held_or_alarmed() {
+    let web = UnitId::service("gym-web");
+    let alarms = |r: &Rig| r.core.notices.iter().filter(|n| **n == crate::hold::alarm(&web)).count();
+    // A network tool that is down before the daemon has looked at all (as
+    // after a release: its earlier state was an override, not a running unit),
+    // no probes, the first tick not yet run.
+    let down = || {
+        let store = MemStore::new(8 << 20);
+        let fake = gym_world(store.clone());
+        {
+            let mut w = fake.w();
+            for g in w.gens.values_mut() {
+                if let Some(d) = g.eval.units.get_mut(&web) {
+                    d.holds = true;
+                    d.probes.retain(|p| p.role != ProbeRole::Readiness);
+                }
+            }
+            if let Some(d) = w.base_units.get_mut(&web) {
+                d.holds = true;
+                d.probes.retain(|p| p.role != ProbeRole::Readiness);
+            }
+            w.steers_traffic(&web);
+            w.hold_on_failure.insert(web.clone());
+            w.alive.insert(100);
+            w.units.get_mut(&web).unwrap().observed = Observed::Bound;
+        }
+        let mut j = Journal::open(store).unwrap();
+        j.append(fake.w().now, Record::KnownGood(GenerationId(1))).unwrap();
+        let core = Core::start(j, fake.clone(), OwnerId::Daemon { pid: 100, boot_id: Hash::ZERO }, config());
+        Rig { fake, core }
+    };
+    // Up by the time the hold step asks again: no hold, no alarm.
+    let mut r = down();
+    r.fake.w().set_after_observe.insert(web.clone(), Observed::Active);
+    r.ticks(1);
+    assert_eq!(r.calls("hold(service:gym-web)"), 0, "held a unit that was up: {:?}", r.core.notices);
+    assert_eq!(alarms(&r), 0, "{:?}", r.core.notices);
+    assert!(!r.fake.w().held.contains(&web) && r.core.ledger().holds().is_empty());
+    r.ticks(5);
+    assert_eq!(r.calls("hold(service:gym-web)"), 0);
+    assert_eq!(alarms(&r), 0, "{:?}", r.core.notices);
+    // Starting at the second look (activating: the start landed between the
+    // tick's read and the look, vm-netsec in the gating catalog 47264085760:
+    // a unit started by hand after an attested stop, looked at in the 0.4 s it
+    // was activating): the same, no hold and no alarm. Read stopped first, an
+    // `activating` read can only be a start.
+    let mut r = down();
+    let activating = Observed::Transitioning { from: Box::new(Observed::Bound), since: Timestamp(0) };
+    r.fake.w().set_after_observe.insert(web.clone(), activating);
+    r.ticks(1);
+    assert_eq!(r.calls("hold(service:gym-web)"), 0, "held a unit that was starting: {:?}", r.core.notices);
+    assert_eq!(alarms(&r), 0, "{:?}", r.core.notices);
+    assert!(!r.fake.w().held.contains(&web) && r.core.ledger().holds().is_empty());
+    // Waiting out its restart delay at the second look (systemd's
+    // `activating`/`auto-restart`, which the real backend reads as Failed): a
+    // crashed unit is down, not starting: held and alarmed.
+    let mut r = down();
+    r.fake.w().set_after_observe.insert(web.clone(), Observed::Failed(Reason::ExitCode(9)));
+    r.ticks(1);
+    assert!(r.fake.w().held.contains(&web), "a unit waiting to restart was let off: {:?}", r.core.notices);
+    assert_eq!(alarms(&r), 1, "{:?}", r.core.notices);
+    // Still down at the second look: held, alarmed once.
+    let mut r = down();
+    r.ticks(1);
+    assert!(r.fake.w().held.contains(&web), "{:?}", r.core.notices);
+    assert_eq!(alarms(&r), 1, "{:?}", r.core.notices);
+    // The second look cannot be read: held (fail closed).
+    let mut r = down();
+    r.fake.w().unreadable_after_observe.insert(web.clone());
+    r.ticks(1);
+    assert!(r.fake.w().held.contains(&web), "an unreadable second look must hold: {:?}", r.core.notices);
+    assert_eq!(alarms(&r), 1, "{:?}", r.core.notices);
+}
+
+/// The residue rule's own hold: a network tool up at the last tick and read
+/// stopped now would be held first (HoldFirst) and alarmed; up again at the
+/// second look, no hold and no alarm. This is the path that produced the hold
+/// when the network_holds check was already in place.
+#[test]
+fn a_network_tool_up_again_after_the_tick_read_it_is_not_held_by_the_residue_rule() {
+    let web = UnitId::service("gym-web");
+    // (Starting at the second look is let off too: activating after a read of
+    // stopped is a start.)
+    for second in [Observed::Active, Observed::Transitioning { from: Box::new(Observed::Bound), since: Timestamp(0) }] {
+        let mut r = rig_with_network_tool(true, true);
+        r.ticks(3);
+        r.fake.w().stop_out_of_band(&web);
+        r.fake.w().set_after_observe.insert(web.clone(), second.clone());
+        r.ticks(1);
+        assert_eq!(
+            r.calls("hold(service:gym-web)"),
+            0,
+            "residue held a unit that was {second:?}: {:?}",
+            r.core.notices
+        );
+    }
+    // Crashed since the tick read it (Failed at the second look, as systemd's
+    // `activating`/`auto-restart` reads): a network tool is still held (by
+    // network_holds, which looks again for itself and takes Failed as down),
+    // and no stop is inferred for it.
+    let mut r = rig_with_network_tool(true, true);
+    r.ticks(3);
+    r.fake.w().stop_out_of_band(&web);
+    r.fake.w().set_after_observe.insert(web.clone(), Observed::Failed(Reason::ExitCode(9)));
+    r.ticks(1);
+    assert_eq!(r.calls("hold(service:gym-web)"), 1, "a crashed network tool went unheld: {:?}", r.core.notices);
+    assert!(r.core.ledger().overrides.is_empty(), "a crash taken for an operator stop");
+    // A unit that is no network tool, the same: its crash is not an override
+    // (the operator's intent); it stays Failed for the incident manager.
+    let mut r = rig_with_tool(false, true, false);
+    r.ticks(3);
+    r.fake.w().stop_out_of_band(&web);
+    r.fake.w().set_after_observe.insert(web.clone(), Observed::Failed(Reason::ExitCode(9)));
+    r.ticks(1);
+    assert!(
+        r.core.ledger().overrides.is_empty(),
+        "a crash taken for an operator stop: {:?}",
+        r.core.ledger().overrides
+    );
+    assert_eq!(r.status("service:gym-web"), UnitStatus::Failed(Reason::ExitCode(9)));
+    let mut r = rig_with_network_tool(true, true);
+    r.ticks(3);
+    r.fake.w().stop_out_of_band(&web);
+    r.fake.w().set_after_observe.insert(web.clone(), Observed::Active);
+    r.ticks(1);
+    assert_eq!(r.calls("hold(service:gym-web)"), 0, "residue held a unit that was up: {:?}", r.core.notices);
+    assert_eq!(r.core.notices.iter().filter(|n| **n == crate::hold::alarm(&web)).count(), 0, "{:?}", r.core.notices);
+    assert!(r.core.ledger().overrides.is_empty() && r.core.ledger().holds().is_empty());
+}
+
+/// §11: a Security unit stopped outside Planarian is alarmed whatever came
+/// after. The residue rule's second look does not let it off: up again at the
+/// second look, the stop is still alarmed (as a restart by systemd is, by its
+/// NRestarts), where a non-Security unit up again is left alone.
+#[test]
+fn a_security_unit_stopped_outside_planarian_is_alarmed_even_if_it_is_up_again() {
+    let sshd = UnitId::service("sshd");
+    let mut r = Rig::new();
+    r.ticks(3);
+    r.fake.w().stop_out_of_band(&sshd);
+    r.fake.w().set_after_observe.insert(sshd.clone(), Observed::Active);
+    r.ticks(1);
+    assert!(
+        r.core.notices.iter().any(|n| n.contains("sshd") && n.contains("security-sensitive, was stopped outside")),
+        "the §11 alarm is lost: {:?}",
+        r.core.notices
+    );
+}
+
+/// The residue rule's second looks have a budget of their own: they do not
+/// spend the tick's hold budget, which the holds and lifts that follow need (a
+/// mass stop, or one hung read, deferred every one of them), and once their
+/// own is spent a unit takes the path it took before the second look.
+#[test]
+fn the_residue_rules_second_looks_spend_their_own_budget_not_the_hold_budget() {
+    let mut r = Rig::new();
+    r.ticks(3);
+    let stopped: Vec<UnitId> =
+        ["gym-web", "gym-syncd", "gym-flap", "gym-restartful"].iter().map(|n| UnitId::service(n)).collect();
+    for u in &stopped {
+        r.fake.w().stop_out_of_band(u);
+    }
+    let (s, defs) = r.core.observe();
+    {
+        let mut w = r.fake.w();
+        w.observe_single_calls = 0;
+        w.command_cost = Millis::secs(3);
+    }
+    r.core.hold_left = HOLD_WAIT;
+    r.core.residue_left = RESIDUE_LOOK_WAIT;
+    r.core.residue(&s, &defs);
+    let looks = r.fake.w().observe_single_calls;
+    assert_eq!(r.core.hold_left, HOLD_WAIT, "the second looks spent the hold budget");
+    assert!((1..=2).contains(&looks), "looks within their own 5 s of 3 s reads: {looks}");
+}
+
+/// The deferral for want of hold budget is bounded to one tick: a stopped,
+/// not-Failed network tool with the budget spent two ticks in a row has no
+/// journal and no alarm on tick 1, exactly one alarm and HoldApplied on tick
+/// 2 (the old path, without the second look), and its host hold on the first
+/// tick with budget. A unit that comes up between ticks 1 and 2 is not
+/// alarmed, and the count starts again after it.
+#[test]
+fn the_budget_deferral_of_a_hold_lasts_one_tick() {
+    let web = UnitId::service("gym-web");
+    let alarms = |r: &Rig| r.core.notices.iter().filter(|n| **n == crate::hold::alarm(&web)).count();
+    let tick = |r: &mut Rig, budget: Millis| {
+        let (s, defs) = r.core.observe();
+        r.core.hold_left = budget;
+        r.core.network_holds(&s, &defs);
+    };
+    let down = || {
+        let r = rig_with_probeless_tool();
+        r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Bound;
+        r
+    };
+    // Tick 1, 2: no budget; tick 3: budget.
+    let mut r = down();
+    tick(&mut r, Millis(0));
+    assert_eq!(alarms(&r), 0, "tick 1: {:?}", r.core.notices);
+    assert!(r.core.ledger().holds().is_empty(), "tick 1 journaled");
+    tick(&mut r, Millis(0));
+    assert_eq!(alarms(&r), 1, "tick 2: {:?}", r.core.notices);
+    assert!(r.core.ledger().holds().contains(&web), "tick 2 journals the hold");
+    assert_eq!(r.calls("hold(service:gym-web)"), 0, "no host hold without budget");
+    tick(&mut r, HOLD_WAIT);
+    assert_eq!(r.calls("hold(service:gym-web)"), 1, "tick 3 makes the host hold: {:?}", r.core.notices);
+    assert!(r.fake.w().held.contains(&web));
+    assert_eq!(alarms(&r), 1, "one alarm in all: {:?}", r.core.notices);
+    // Up between tick 1 and tick 2: no alarm.
+    let mut r = down();
+    tick(&mut r, Millis(0));
+    r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Active;
+    tick(&mut r, Millis(0));
+    assert_eq!(alarms(&r), 0, "{:?}", r.core.notices);
+    // And the count started again: stopped once more, one deferral, no alarm.
+    r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Bound;
+    tick(&mut r, Millis(0));
+    assert_eq!(alarms(&r), 0, "the count was not reset by the unit coming up: {:?}", r.core.notices);
+    assert!(r.core.ledger().holds().is_empty());
+    // A let-off by the second look (stale read, up now, with budget) resets
+    // the count too: tick 1 defers; tick 2 reads it stopped but it is up at
+    // the second look; tick 3, stopped again with no budget, defers once more.
+    let mut r = down();
+    tick(&mut r, Millis(0));
+    let (s, defs) = r.core.observe();
+    r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Active;
+    r.core.hold_left = HOLD_WAIT;
+    r.core.network_holds(&s, &defs);
+    assert_eq!(alarms(&r), 0, "{:?}", r.core.notices);
+    r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Bound;
+    tick(&mut r, Millis(0));
+    assert_eq!(alarms(&r), 0, "a let-off did not reset the count: {:?}", r.core.notices);
+}
+
+/// The residue rule's look budget is the tick's, not the run's: a tick that
+/// spends all of it (a mass stop, long reads) leaves the next tick its own 5 s,
+/// so a unit stopped and up again in that tick is let alone, not held or
+/// inferred. And a look with a little budget left is still made: only a spent
+/// budget refuses one.
+#[test]
+fn the_residue_look_budget_is_renewed_every_tick_and_a_little_budget_still_looks() {
+    let web = UnitId::service("gym-web");
+    let mut r = Rig::new();
+    r.ticks(3);
+    // Tick 1: four units stop, and every read takes 3 s: the budget is spent.
+    for n in ["gym-syncd", "gym-flap", "gym-restartful", "gym-db"] {
+        r.fake.w().stop_out_of_band(&UnitId::service(n));
+    }
+    r.fake.w().command_cost = Millis::secs(3);
+    r.ticks(1);
+    r.fake.w().command_cost = Millis(0);
+    // Tick 2: one stop that is up at the second look: let alone.
+    r.fake.w().stop_out_of_band(&web);
+    r.fake.w().set_after_observe.insert(web.clone(), Observed::Active);
+    r.ticks(1);
+    assert!(
+        !r.core.ledger().overrides.iter().any(|o| o.unit == web),
+        "the look budget was not renewed: {:?}",
+        r.core.notices
+    );
+    assert_eq!(r.calls("restart(service:gym-web)"), 0, "{:?}", r.core.notices);
+    // A look with 1 s of budget left is made (the budget is refused only when spent).
+    let mut r = Rig::new();
+    r.ticks(3);
+    r.fake.w().stop_out_of_band(&web);
+    let (s, defs) = r.core.observe();
+    r.fake.w().observe_single_calls = 0;
+    r.core.residue_left = Millis(1);
+    r.core.residue(&s, &defs);
+    assert_eq!(r.fake.w().observe_single_calls, 1, "a look with budget left was refused");
+}
+
+/// A running unit whose second look took the last of the hold budget is still
+/// let off: the look is `up_now`, not `running_now` (which also needs budget
+/// left, as a lift does). With every command taking the whole 5 s, the look
+/// spends the budget and the unit is up: no hold and no alarm.
+#[test]
+fn a_unit_up_at_a_second_look_that_took_the_last_of_the_budget_is_not_held() {
+    let web = UnitId::service("gym-web");
+    let mut r = rig_with_probeless_tool();
+    r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Bound;
+    let (s, defs) = r.core.observe();
+    r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Active;
+    r.fake.w().command_cost = HOLD_WAIT;
+    r.core.hold_left = HOLD_WAIT;
+    r.core.network_holds(&s, &defs);
+    assert_eq!(r.calls("hold(service:gym-web)"), 0, "{:?}", r.core.notices);
+    assert!(
+        !r.core.notices.iter().any(|n| *n == crate::hold::alarm(&web)),
+        "an alarm for a unit that was up: {:?}",
+        r.core.notices
+    );
+    assert!(r.core.ledger().holds().is_empty());
+}
+
+/// A unit let off by the residue rule's second look is up for the next tick:
+/// a real stop outside Planarian in the tick after it is classified as one
+/// (`was_up`), not missed for a tick because the let-off stored the stale
+/// "stopped".
+#[test]
+fn a_real_stop_right_after_a_let_off_stop_is_still_classified() {
+    let web = UnitId::service("gym-web");
+    let mut r = Rig::new();
+    r.ticks(3);
+    // A false stop: stopped at the read, up at the second look.
+    r.fake.w().stop_out_of_band(&web);
+    r.fake.w().set_after_observe.insert(web.clone(), Observed::Active);
+    r.ticks(1);
+    assert!(r.core.ledger().overrides.is_empty(), "{:?}", r.core.notices);
+    // A real stop in the next tick is inferred as intended, as it always was.
+    r.fake.w().stop_out_of_band(&web);
+    r.ticks(1);
+    assert!(
+        r.core.ledger().overrides.iter().any(|o| o.unit == web),
+        "the real stop after a let-off one was not classified: {:?}",
+        r.core.notices
+    );
+}
+
+/// The second look is for a unit that went down this tick, not for every
+/// unit that is down: one stopped for many ticks costs no read (a process
+/// each, every tick, is the class the idle budget forbids).
+#[test]
+fn a_unit_that_stays_stopped_costs_no_second_look() {
+    let web = UnitId::service("gym-web");
+    let mut r = Rig::new();
+    r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Bound;
+    // Stopped, and not up at the last tick (nothing is known of it): the
+    // residue rule asks systemd nothing more about it, tick after tick.
+    for _ in 0..3 {
+        let (s, defs) = r.core.observe();
+        assert_eq!(s.status(&web, &defs), UnitStatus::Stopped);
+        r.fake.w().observe_single_calls = 0;
+        r.core.residue_left = RESIDUE_LOOK_WAIT;
+        r.core.residue(&s, &defs);
+        assert_eq!(r.fake.w().observe_single_calls, 0, "a stopped unit was asked about again");
+    }
+}
+
+/// A unit read Failed is never asked again by the residue rule: a kill is a
+/// different class (it is decided by NRestarts, the incident path), not a
+/// stale stop.
+#[test]
+fn the_residue_rule_does_not_look_again_at_a_failed_unit() {
+    let web = UnitId::service("gym-web");
+    let mut r = Rig::new();
+    r.ticks(3);
+    r.fake.w().signal(&web, 9);
+    let (s, defs) = r.core.observe();
+    r.fake.w().observe_single_calls = 0;
+    r.core.hold_left = HOLD_WAIT;
+    r.core.residue_left = RESIDUE_LOOK_WAIT;
+    r.core.residue(&s, &defs);
+    assert_eq!(r.fake.w().observe_single_calls, 0, "a Failed read was asked again");
+}
+
+/// The second look only lets off a unit read stopped or absent. A unit read
+/// Failed was killed or crashed: its hold and its alarm stand even if systemd
+/// has restarted it by the time the hold step asks again (D25: the alarm is
+/// the person's news that the unit ended, not whether it is up now).
+#[test]
+fn a_unit_read_failed_is_held_and_alarmed_even_if_it_is_up_again() {
+    let web = UnitId::service("gym-web");
+    let alarms = |r: &Rig| r.core.notices.iter().filter(|n| **n == crate::hold::alarm(&web)).count();
+    let mut r = rig_with_probeless_tool();
+    // Failed at the read, no OnFailure= hold on the host, up at the second look.
+    r.fake.w().hold_on_failure.remove(&web);
+    r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Failed(Reason::ExitCode(9));
+    r.fake.w().set_after_observe.insert(web.clone(), Observed::Active);
+    r.ticks(1);
+    assert!(r.core.ledger().holds().contains(&web), "a Failed unit's hold is journaled: {:?}", r.core.notices);
+    assert_eq!(alarms(&r), 1, "{:?}", r.core.notices);
+}
+
+/// A unit read Absent (its unit file not loaded: still a stop of a network
+/// tool) that is up at the second look is let off as a stopped one is: no
+/// hold, no alarm.
+#[test]
+fn a_unit_read_absent_that_is_up_at_the_second_look_is_not_held_or_alarmed() {
+    let web = UnitId::service("gym-web");
+    let alarms = |r: &Rig| r.core.notices.iter().filter(|n| **n == crate::hold::alarm(&web)).count();
+    let mut r = rig_with_probeless_tool();
+    // Down, not seen up at the last tick by the residue rule: set after the ticks.
+    r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Absent;
+    r.fake.w().set_after_observe.insert(web.clone(), Observed::Active);
+    r.ticks(1);
+    assert_eq!(r.calls("hold(service:gym-web)"), 0, "{:?}", r.core.notices);
+    assert_eq!(alarms(&r), 0, "{:?}", r.core.notices);
+    assert!(r.core.ledger().holds().is_empty());
+}
+
+/// The hold budget is spent before the second look (other units' hold calls
+/// took it): the daemon applies no hold of its own and journals nothing, with
+/// no alarm for a unit that may be up (a skipped call is not news); the next
+/// tick, with its own budget, decides on a fresh read.
+#[test]
+fn a_spent_hold_budget_defers_a_hold_without_journal_or_alarm() {
+    let web = UnitId::service("gym-web");
+    let alarms = |r: &Rig| r.core.notices.iter().filter(|n| **n == crate::hold::alarm(&web)).count();
+    for (up_now, name) in [(true, "a unit that started since the read"), (false, "a unit that is still down")] {
+        let mut r = rig_with_probeless_tool();
+        r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Bound;
+        // The tick's read: the unit is stopped, expected, protecting.
+        let (s, defs) = r.core.observe();
+        if up_now {
+            r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Active;
+        }
+        r.core.hold_left = Millis(0);
+        r.fake.w().observe_single_calls = 0;
+        let applied = r.core.network_holds(&s, &defs);
+        // No budget: no second look at all (a hung read would cost the tick
+        // its whole timeout with the budget already spent), only the deferral.
+        assert_eq!(r.fake.w().observe_single_calls, 0, "{name}: a read with the budget spent");
+        assert!(!applied, "{name}");
+        assert_eq!(r.calls("hold(service:gym-web)"), 0, "{name}: a hold with no budget");
+        assert_eq!(alarms(&r), 0, "{name}: an alarm with no budget: {:?}", r.core.notices);
+        assert!(r.core.ledger().holds().is_empty(), "{name}: journaled with no budget");
+        // The next tick has its own budget and decides on a fresh read.
+        r.ticks(2);
+        assert_eq!(r.fake.w().held.contains(&web), !up_now, "{name}: {:?}", r.core.notices);
+        assert_eq!(alarms(&r), usize::from(!up_now), "{name}: {:?}", r.core.notices);
+    }
+}
+
+/// D29, the residue rule: a unit up at the last tick, read stopped now, and
+/// running again by the time the rule decides (a release, systemd's restart)
+/// is left alone: no inferred override, no hold, no restart. Still down, or
+/// not readable the second time: the path it always took.
+#[test]
+fn a_unit_that_started_after_the_tick_read_it_stopped_is_left_alone() {
+    let web = UnitId::service("gym-web");
+    let mut r = Rig::new();
+    r.ticks(3);
+    // Stopped outside Planarian, and up again right after the tick's read.
+    r.fake.w().stop_out_of_band(&web);
+    r.fake.w().set_after_observe.insert(web.clone(), Observed::Active);
+    r.ticks(1);
+    assert!(r.core.ledger().overrides.is_empty(), "inferred a stop for a running unit: {:?}", r.core.notices);
+    assert_eq!(r.calls("restart(service:gym-web)"), 0, "{:?}", r.core.notices);
+    r.ticks(5);
+    assert!(r.core.ledger().overrides.is_empty(), "{:?}", r.core.notices);
+    assert_eq!(r.calls("restart(service:gym-web)"), 0);
+    assert_eq!(r.status("service:gym-web"), UnitStatus::Running);
+    // Still down at the second look: the stop is inferred as before.
+    let mut r = Rig::new();
+    r.ticks(3);
+    r.fake.w().stop_out_of_band(&web);
+    r.ticks(1);
+    assert!(
+        r.core.ledger().overrides.iter().any(|o| o.unit == web) || r.calls("restart(service:gym-web)") > 0,
+        "{:?}",
+        r.core.notices
+    );
+    // The second look cannot be read: the same path.
+    let mut r = Rig::new();
+    r.ticks(3);
+    r.fake.w().stop_out_of_band(&web);
+    r.fake.w().unreadable_after_observe.insert(web.clone());
+    r.ticks(1);
+    assert!(
+        r.core.ledger().overrides.iter().any(|o| o.unit == web) || r.calls("restart(service:gym-web)") > 0,
+        "{:?}",
+        r.core.notices
+    );
+}
+
 /// The alarm for a hold the daemon finds already standing and the lift of
 /// that hold are never the same observation, even for a tool that is
 /// Running again by then (systemd restarted it before the daemon looked).
@@ -4325,10 +4800,14 @@ mod unmanaged_tools {
                 w.auto_restarts_commands = 0;
                 w.observe_counts.clear();
                 w.observe_many_calls = 0;
+                w.observe_single_calls = 0;
             }
             r.ticks(10);
             let (asked, commands, observes, many) = {
                 let w = r.fake.w();
+                // Every unit's state is asked of systemd in a batch: no
+                // single-unit command in an idle tick.
+                assert_eq!(w.observe_single_calls, 0, "{instances} instances: single-unit observe commands");
                 (
                     w.auto_restarts_asked.clone(),
                     w.auto_restarts_commands,
@@ -4345,10 +4824,13 @@ mod unmanaged_tools {
         assert!(base.len() >= 3, "several Security services are asked: {base:?}");
         // What a tick spawns per unmanaged instance is capped by the
         // rotation: past 8 instances, per-unit observes and `observe_many`
-        // commands are flat (at most one command a tick here), whatever the
+        // commands are flat (at most two commands a tick here), whatever the
         // count (prop-auditor, #106: the class of this regression).
         let (_, observes_8, many_8) = asked(8);
-        assert!(many_8 <= 10, "at most one observe_many a tick: {many_8} in 10");
+        assert!(
+            many_8 <= 20,
+            "at most two observe_many a tick (the manifest's units, the unmanaged rotation): {many_8} in 10"
+        );
         for n in [1usize, 8, 40, 100] {
             let (got, observes, many) = asked(n);
             if n >= 8 {

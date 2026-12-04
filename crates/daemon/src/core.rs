@@ -70,6 +70,11 @@ pub const CHAIN_CHECK_EVERY: Millis = Millis::secs(3600);
 /// asks for on a network tool's stop outside Planarian; past it the hold
 /// counts as held (fail closed) and its job goes on in the host.
 pub const HOLD_WAIT: Millis = Millis::secs(5);
+/// The residue rule's second looks (a unit it read stopped, asked again before
+/// it acts on that) share this much time a tick, apart from the hold budget:
+/// a mass stop, or one hung read, must not defer every hold and lift of the
+/// tick (D29). Spent, a unit takes the path it took before the second look.
+pub const RESIDUE_LOOK_WAIT: Millis = Millis::secs(5);
 /// §12d: how long a hold the host has not confirmed waits before it is
 /// asked for again (its job may still land meanwhile; the host is checked
 /// every tick).
@@ -279,6 +284,8 @@ pub struct Core<B: Backends + Clone, S: Store> {
     exec_flag_pending: BTreeMap<(UnitId, String, String), u64>,
     /// §12d: the end of this tick's hold budget (`hold_wait`).
     hold_left: Millis,
+    /// What is left of this tick's `RESIDUE_LOOK_WAIT`.
+    residue_left: Millis,
     /// Generation transactions withdrawn from `Built` for a rollback about to
     /// run (§12f, I6; owner decision, Nov 2), with when each began waiting,
     /// to prepare again once no generation transaction is active.
@@ -298,6 +305,9 @@ pub struct Core<B: Backends + Clone, S: Store> {
     /// when they stop, never restarted, never an incident. Set each observe.
     unmanaged: BTreeSet<UnitId>,
     unmanaged_unreadable_noted: bool,
+    /// Units whose hold the daemon deferred last tick for want of hold budget
+    /// (`network_holds`): a second deferral in a row takes the old path.
+    hold_deferred: BTreeSet<UnitId>,
     /// Per unmanaged tool, whether netwatch said it protected traffic the last
     /// time it was observed running (its latch): a footprint exists only while
     /// an instance runs, so when it is down this says what it was doing. Its
@@ -503,6 +513,7 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             exec_flagged: BTreeSet::new(),
             exec_flag_pending: BTreeMap::new(),
             hold_left: HOLD_WAIT,
+            residue_left: RESIDUE_LOOK_WAIT,
             withdrawn: vec![],
             earlier: BTreeMap::new(),
             touched: BTreeSet::new(),
@@ -510,6 +521,7 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             network_tools,
             unmanaged: BTreeSet::new(),
             unmanaged_unreadable_noted: false,
+            hold_deferred: BTreeSet::new(),
             unmanaged_latch: BTreeMap::new(),
             unmanaged_cursor: 0,
             unmanaged_listed: None,
@@ -1185,6 +1197,8 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             })
             .map(|d| d.id.clone())
             .collect();
+        // Deferrals count ticks in a row, and only for units this tick looks at.
+        self.hold_deferred.retain(|u| units.contains(u));
         if units.is_empty() {
             return false;
         }
@@ -1239,6 +1253,10 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             if on_host == Some(false) && !hold::failed(s, defs, &u) {
                 // Neither failed nor held: the next episode's timeout alarms again.
                 self.hold_unconfirmed.remove(&u);
+            }
+            // A deferral counts only while the unit stays down and unheld.
+            if in_journal || on_host == Some(true) || !hold::failed(s, defs, &u) {
+                self.hold_deferred.remove(&u);
             }
             if lifted.contains(&u) {
                 continue;
@@ -1335,6 +1353,21 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             // cleanup. Once it no longer protects and has no standing hold,
             // cleanup must not start a new hold on its traffic.
             if !s.protecting.contains(&u) && !in_journal && on_host == Some(false) {
+                continue;
+            }
+            // A hold the daemon is about to apply for a unit read as stopped
+            // (not Failed: OnFailure= holds a failure itself): the tick read
+            // it before its probes, and a release or a start since then (the
+            // override gone, the unit up) would read as "stopped outside
+            // Planarian": a hold and an alarm for a unit that is running
+            // (vm-netsec on #109, D29). Ask again; only a unit that is up now
+            // is let off, and an unreadable answer holds (fail closed).
+            if !in_journal
+                && on_host != Some(true)
+                && hold::failed(s, defs, &u)
+                && matches!(s.status(&u, defs), UnitStatus::Stopped | UnitStatus::Absent)
+                && self.defer_or_let_off(&u)
+            {
                 continue;
             }
             if hold::failed(s, defs, &u) {
@@ -1434,10 +1467,76 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
     /// the hold and lift calls, and the lift waits for the next tick if it
     /// used the rest of it.
     fn running_now(&mut self, u: &UnitId) -> bool {
+        self.up_now(u) && self.hold_wait().is_some()
+    }
+
+    /// A hold of the daemon's own for a unit read stopped, about to be
+    /// journaled and alarmed: whether to put that off (true) or go on. With no
+    /// hold budget left for the second look (or the hold) it is put off for one
+    /// tick, with no journal and no alarm for a unit that may be up; a second
+    /// deferral in a row takes the old path (the journal and the alarm, with no
+    /// second look), so the alarm is at most a tick late while the budget is
+    /// starved, and the hold is made on the first tick with budget. With
+    /// budget, the second look lets off a unit that is up now.
+    fn defer_or_let_off(&mut self, u: &UnitId) -> bool {
+        if self.hold_wait().is_none() {
+            return self.hold_deferred.insert(u.clone());
+        }
+        if self.started_now(u) {
+            self.hold_deferred.remove(u);
+            return true;
+        }
+        false
+    }
+
+    /// Whether systemd says the unit is Running at this moment (one call,
+    /// charged to the hold budget), whatever budget is left after it: for a
+    /// decision to act on what the tick read, which a start since then
+    /// (a release, systemd's own restart) has made stale. An unreadable
+    /// answer is not up.
+    fn up_now(&mut self, u: &UnitId) -> bool {
         let t0 = self.b.clock().boot_now();
-        let running = matches!(self.b.units().observe(u), Ok(Observed::Active));
+        let up = matches!(self.b.units().observe(u), Ok(Observed::Active));
         self.hold_spent(t0);
-        running && self.hold_wait().is_some()
+        up
+    }
+
+    /// `up_now` for a unit the tick read stopped (or absent): up, or starting.
+    /// Having read it inactive, a second read of `activating` can only be a
+    /// start since (a unit does not go from inactive to `deactivating`), and
+    /// the start landing between the tick's read and this look must not be
+    /// held or alarmed as a stop (vm-netsec, gating catalog 47264085760: the
+    /// look fell in the 0.4 s a unit was activating). A Transitioning read
+    /// still justifies no hold. An unreadable answer is not started.
+    fn started_now(&mut self, u: &UnitId) -> bool {
+        let t0 = self.b.clock().boot_now();
+        let started = matches!(self.b.units().observe(u), Ok(Observed::Active | Observed::Transitioning { .. }));
+        self.hold_spent(t0);
+        started
+    }
+
+    /// The residue rule's second look: the same read, charged to its own
+    /// budget (`RESIDUE_LOOK_WAIT`) and not the hold budget, and not made at
+    /// all once that is spent (the unit then takes the path it took before).
+    /// True when the unit has changed since the tick read it stopped: up,
+    /// starting, or Failed (it ran again and ended, or waits out its restart
+    /// delay). A stop inferred from the tick's read is then stale, and a
+    /// crash is never taken for the operator's intent (it would be recorded
+    /// as an override and left unrepaired): the unit is read afresh next
+    /// tick, and a network tool is held by `network_holds` now. Only a stop
+    /// still standing, or an unreadable answer, takes the old path.
+    fn look_again(&mut self, u: &UnitId) -> bool {
+        if self.residue_left.0 == 0 {
+            return false;
+        }
+        let t0 = self.b.clock().boot_now();
+        let up = matches!(
+            self.b.units().observe(u),
+            Ok(Observed::Active | Observed::Transitioning { .. } | Observed::Failed(_))
+        );
+        let took = self.b.clock().boot_now().0.saturating_sub(t0.0);
+        self.residue_left = Millis(self.residue_left.0.saturating_sub(took));
+        up
     }
 
     /// Asks the host to lift a hold already journaled as lifted. A lift the
@@ -1888,6 +1987,23 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             }
             let was_up = matches!(self.prev_status.get(u), Some(UnitStatus::Running | UnitStatus::Degraded(_)));
             let now_down = matches!(st, UnitStatus::Failed(_) | UnitStatus::Stopped);
+            // A unit up at the last tick and read cleanly stopped now: the read
+            // came before the tick's probes, and a start since (a release,
+            // systemd's own restart) must not become an inferred override, a
+            // hold or a restart of a unit that is running (D29). Ask again;
+            // only a unit that is up now is let alone, and an unreadable
+            // answer takes the path below.
+            // Not a Security unit: §11 alarms its stop whatever came after (the
+            // read was true when it was made, and nothing was attested), as
+            // it does for one that systemd restarted (NRestarts).
+            if was_up
+                && st == UnitStatus::Stopped
+                && !def.sensitivity.contains(Sensitivity::Security)
+                && self.look_again(u)
+            {
+                current.insert(u.clone(), UnitStatus::Running);
+                continue;
+            }
             current.insert(u.clone(), st.clone());
             // The decision is the pure classifier's (U3; Kani: exec::kani).
             let facts = EndingFacts {
@@ -2210,6 +2326,7 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
         // §12d: all hold calls in this tick share one HOLD_WAIT, spent only
         // by the hold calls themselves (hold_wait).
         self.hold_left = HOLD_WAIT;
+        self.residue_left = RESIDUE_LOOK_WAIT;
         // I7's agent for an approval is needed only while the change is
         // parked; a cancelled, expired, invalidated or refused one leaves.
         // An approved one leaves `ex.parked` only inside `Executor::approve`,
