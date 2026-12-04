@@ -5893,3 +5893,61 @@ fn a_refused_approval_of_a_release_resets_nothing() {
     assert_eq!(r.status("service:gym-app"), UnitStatus::Overridden(OverrideDesired::Stopped));
     assert_eq!(r.status("service:gym-db"), UnitStatus::Overridden(OverrideDesired::Stopped));
 }
+
+/// "start X again" asks for a LiftOverride (intent): the same human act as
+/// `planarian release X`, so it reopens the incident and releases the units
+/// stopped with it when it commits at once. It went through `user_submit`
+/// without the release's after-commit work.
+#[test]
+fn releasing_by_asking_resets_the_incident_and_releases_the_linked_stops() {
+    let (db, app) = (UnitId::service("gym-db"), UnitId::service("gym-app"));
+    let mut r = Rig::new();
+    r.ticks(2);
+    r.fake.w().stop_out_of_band(&db);
+    r.ticks(40);
+    assert_eq!(r.status("service:gym-db"), UnitStatus::Overridden(OverrideDesired::Stopped));
+    assert_eq!(r.status("service:gym-app"), UnitStatus::Overridden(OverrideDesired::Stopped));
+    escalated_incident_on(&mut r, &db);
+    let resp = r.core.handle(ADMIN, Request::Ask { phrase: "start gym-db again".into(), choice: None });
+    assert!(matches!(resp, Response::Done { state: TxnState::Committed, .. }), "{resp:?}");
+    let l = r.core.ledger();
+    assert!(
+        l.overrides.iter().all(|o| o.unit != db && o.unit != app),
+        "the units stopped together were not released: {:?}",
+        l.overrides
+    );
+    let (budget, escalated) = incident_of(&r, &db).expect("the incident is still there");
+    assert!(budget >= 1 && !escalated, "a release by asking did not reopen the incident ({budget}, {escalated})");
+}
+
+/// And parked, then approved: the same through `ask` (Security, a
+/// non-administrator).
+#[test]
+fn a_release_asked_for_that_parks_and_is_approved_resets_the_incident() {
+    let sshd = UnitId::service("sshd");
+    let mut r = Rig::new();
+    r.ticks(2);
+    sshd_overridden_by_alice(&mut r);
+    escalated_incident_on(&mut r, &sshd);
+    let resp = r.core.handle(ALICE, Request::Ask { phrase: "start sshd again".into(), choice: None });
+    let Response::NeedsApproval { approve, .. } = resp else { panic!("{resp:?}") };
+    assert_eq!(incident_of(&r, &sshd), Some((0, true)), "parked: no human has acted yet");
+    let resp = r.core.handle(ADMIN.at_terminal(), Request::Approve { hash: approve });
+    assert!(matches!(resp, Response::Done { state: TxnState::Committed, .. }), "{resp:?}");
+    assert!(incident_of(&r, &sshd).is_some_and(|(b, e)| b >= 1 && !e));
+}
+
+/// A release by asking that is refused (an unauthorized user) resets nothing.
+#[test]
+fn a_refused_release_by_asking_leaves_the_incident_alone() {
+    let db = UnitId::service("gym-db");
+    let mut r = Rig::new();
+    r.ticks(2);
+    r.fake.w().stop_out_of_band(&db);
+    r.ticks(40);
+    escalated_incident_on(&mut r, &db);
+    let resp = r.core.handle(ALICE, Request::Ask { phrase: "start gym-db again".into(), choice: None });
+    assert!(!matches!(resp, Response::Done { state: TxnState::Committed, .. }), "{resp:?}");
+    assert_eq!(incident_of(&r, &db), Some((0, true)), "a refused release by asking reset the incident: {resp:?}");
+    assert_eq!(r.status("service:gym-app"), UnitStatus::Overridden(OverrideDesired::Stopped));
+}
