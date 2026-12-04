@@ -15,16 +15,17 @@
 #          stopped condition's median p99 (below) is reported next to the CPU,
 #          so a slow runner shows at a glance.
 #   game   Xonotic's timedemo under MangoHud, software-rendered (llvmpipe),
-#          up to eight rounds, each running the three conditions once, in an
-#          order shuffled within the round by a fixed seed (printed): Planarian
-#          stopped, idle, and busy (a watched service crashed and repaired
+#          up to eight rounds, each running the three conditions once, in a
+#          balanced order (two Latin squares, nix/tests/bench_lib.py; each
+#          condition once in each position over rounds 1-3 and over 4-6, and
+#          the order of every round printed): Planarian stopped, idle, and busy (a watched service crashed and repaired
 #          every 30 s). A round starts only if the time budget allows it (a
 #          slow runner gets fewer, never fewer than five). Each
 #          run's p99 frame time, from MangoHud's per-frame log only (a run
 #          without one has no p99; R13), is compared between conditions with a
 #          two-sided Mann-Whitney U test (alpha 0.01; with eight runs a side
-#          a complete separation gives p = 0.00016 and one overlapping pair
-#          about 0.0008, where five a side gave 0.0079 for a complete one).
+#          a complete separation gives p = 0.00016 and one swapped pair about
+#          0.0003, where five a side gave 0.0079 for a complete one).
 #
 # Without a GPU this measures Planarian's CPU interference with a CPU-bound
 # renderer, which is the harder case for it; a real reference machine runs
@@ -61,7 +62,7 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
-    import base64, importlib.util, json, random, statistics, time
+    import base64, importlib.util, json, statistics, time
 
     # The pure parts (the game-run parse, the exact test, the round budget, the
     # idle CPU figure), checked offline by the flake check `bench-lib`.
@@ -249,14 +250,13 @@ pkgs.testers.runNixOSTest {
     if demo:
         with subtest("game"):
             runs = {"stopped": [], "idle": [], "busy": []}
-            # The order of the conditions within a round is shuffled, from a
-            # fixed seed that is printed, so that a drift of the runner over
-            # a round (thermal, a noisy neighbour) does not always fall on the
-            # same condition, and a run can be reproduced.
-            SEED, ROUNDS, MIN_ROUNDS, BUDGET_S = 20261204, 8, 5, 19000  # budget: seconds from the test's start
-            rng = random.Random(SEED)
-            print(f"game: seed {SEED}, up to {ROUNDS} rounds (at least {MIN_ROUNDS}), round-start budget {BUDGET_S} s from the test's start")
-            report["game"].update({"seed": SEED, "rounds_planned": ROUNDS, "order": []})
+            # The order of the conditions within a round is balanced (two Latin
+            # squares: bench_lib.round_order), so that a drift of the runner
+            # over a round (thermal, a noisy neighbour) does not always fall on
+            # the same condition; each round's order is printed and reported.
+            ROUNDS, MIN_ROUNDS, BUDGET_S = 8, 5, 19000  # budget: seconds from the test's start
+            print(f"game: up to {ROUNDS} rounds (at least {MIN_ROUNDS}), round-start budget {BUDGET_S} s from the test's start")
+            report["game"].update({"rounds_planned": ROUNDS, "order": []})
             worst_round_s = 0.0
             for i in range(ROUNDS):
                 # A round starts only if it fits in the time budget, counted
@@ -270,8 +270,7 @@ pkgs.testers.runNixOSTest {
                     print(report["game"]["note"])
                     break
                 round_began = time.monotonic()
-                order = ["stopped", "idle", "busy"]
-                rng.shuffle(order)
+                order = lib.round_order(i)
                 report["game"]["order"].append(order)
                 print(f"round {i}: {order}")
                 for cond in order:

@@ -58,6 +58,22 @@ def mann_whitney_p(a, b):
     return hits / n
 
 
+# The order of the conditions in a round: two 3x3 Latin squares, so that each
+# condition is run in each position equally often and a drift of the runner
+# over a round (thermal, a noisy neighbour) never lands on one condition. Rounds
+# 1-3 are the first square, 4-6 the second (so all six permutations appear),
+# and 7-8 repeat 1-2; any prefix of 3 or 6 rounds is exactly balanced.
+SQUARES = (
+    (("stopped", "idle", "busy"), ("idle", "busy", "stopped"), ("busy", "stopped", "idle")),
+    (("stopped", "busy", "idle"), ("busy", "idle", "stopped"), ("idle", "stopped", "busy")),
+)
+
+
+def round_order(i):
+    """The conditions' order in round `i` (from 0)."""
+    return list(SQUARES[(i % 6) // 3][i % 3])
+
+
 def round_may_start(i, min_rounds, elapsed_s, worst_round_s, budget_s):
     """Whether round `i` (from 0) starts: the first `min_rounds` always do; a
     later one only if, with the worst round seen so far taken with a margin, it

@@ -24,6 +24,21 @@ assert abs(b.mann_whitney_p(high, low) - 2 / 12870) < 1e-12
 assert b.mann_whitney_p(low, low) == 1.0
 assert b.mann_whitney_p([1, 2, 3, 4, 5, 6, 7, 9.0], [0, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.0]) > 0.5
 
+# The order of the conditions: for 3, 6 and 8 rounds, each condition's count in
+# each position; exactly equal for 3 and 6, within one for 8; and all six
+# permutations appear in six rounds.
+conds = ("stopped", "idle", "busy")
+for n, spread in ((3, 0), (6, 0), (8, 1)):
+    orders = [b.round_order(i) for i in range(n)]
+    assert all(sorted(o) == sorted(conds) for o in orders), orders
+    for pos in range(3):
+        counts = [sum(o[pos] == c for o in orders) for c in conds]
+        assert max(counts) - min(counts) == spread, (n, pos, counts)
+        if spread == 0:
+            assert counts == [n // 3] * 3, (n, pos, counts)
+assert len({tuple(b.round_order(i)) for i in range(6)}) == 6
+assert b.round_order(6) == b.round_order(0) and b.round_order(7) == b.round_order(1)
+
 # The round budget: the first five always start; a later one needs the worst
 # round seen (not the last) with a margin to fit.
 assert b.round_may_start(0, 5, 99999, 0, 19000)
