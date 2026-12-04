@@ -23,9 +23,8 @@ from `a534445` only in docs, the bench harness and its offline check); and
 every named test, run by name at `eb69bd8` (38 test cases matched them and
 passed; the Verus lemma `agents_and_unattributed_are_refused` is checked by
 the `verus` flake check). Every commit cited below is an ancestor of main
-(`git compare`), either directly or through PR #2 (merge `62bb837`) or PR #6
-(merge `365e186`); this clone is shallow, so `git merge-base` alone cannot
-show it.
+(GitHub's compare), either directly or through PR #2 (merge `62bb837`) or PR #6
+(merge `365e186`), whose branch commits are not in main's first-parent history.
 
 Status: **open** (the defect or gap is present at `b219d81`), **partly**
 (some of it is closed; the rest is open, as stated), **closed** (with the
@@ -45,7 +44,7 @@ implementation it requires is listed as open or closed separately).
 | R07 | Already-degraded units can lose more health without blocking commit | was open at `b219d81` | `host.rs`'s check compares unit status, skips units not Running before | §9 per-probe post-check | closed: `ff11187` (#2); `degraded-unit-loses-a-probe` (fake, PASS); `host.rs` compares each probe that passed before (`pre_passing`) |
 | R08 | Rejected release requests still replenish repair budgets | was open at `b219d81` | `core.rs`: `LiftOverride` calls `incidents.human_acted` whatever the result | §13 | closed: `4d27bce` (main); `release-refused-leaves-incident` (fake, VM job green); `core.rs` calls `human_acted` only after a committed release |
 | R09 | Unauthorized callers can reach expensive prebuild work | was open at `b219d81` | `user_submit` queues `prebuild_job` before `decide` runs | §12 admission before work | closed: `443667e` (#2); `unauthorized-change-does-no-work` (fake, PASS); `user_submit` admits before it queues a prebuild |
-| R10 | Failed dry activation is accepted as usable risk evidence | was open at `b219d81` | `nixos.rs` parses `dry-activate` output without checking its exit or timeout | §9 step 3, rule 21 | closed: `c6347cb` (main); `dry-activate-exit-nonzero`, `-timeout`, `-truncated` (fake, PASS); a dry activation without a plan is `ActivationUnknown` |
+| R10 | Failed dry activation is accepted as usable risk evidence | was open at `b219d81` | `nixos.rs` parses `dry-activate` output without checking its exit or timeout | §9 step 3, rule 21 | closed: `c6347cb` (main); `dry-activate-exit-nonzero`, `dry-activate-timeout`, `dry-activate-truncated` (fake, PASS); a dry activation without a plan is `ActivationUnknown` |
 | R11 | Override replacement is check-then-rename, not compare-and-swap | closed | `swap_override` compares and renames under an exclusive `flock` on `planarian/`; promote, restore and collect under `profile.lock`; `txn/<id>/` by exclusive `mkdir`, swept after the checkpoint; the override store pruned (C5) | I23 under `flock`; X-12 | closed: `867ffc1` (#6); `en-i23-third-party-override-kept` (fake, VM job green) |
 | R12 | The VM catalog runner exits 0 after total build failure | closed | `run-vm.sh` and `vm.yml` apply `nix/gym/harness-contract.py`: nonzero on ERROR, FAIL, PARTIAL, and on an UNSUPPORTED must-pass or acceptance entry without a waiver row in `docs/deviations.md` ("Harness waivers") naming entry and harness | §15 harness contract | closed: `62fb19e` (#6); the harness contract runs in CI (`--strict`) and in `vm.yml` |
 | R13 | The benchmark cannot establish the full invisibility claim | closed: bench run 41338935488 (below) | idle from cgroup accounting over every Planarian service and op unit (CPUUsageNSec; RSS and wakeups of every process in them); p99 from MangoHud's per-frame log only, no fallback | §15, §21 | closed (the benchmark can establish the claim); the budget itself is failing on main: `docs/ga-status.md` criterion 4 and ledger D27, not a defect of this finding |
@@ -172,11 +171,13 @@ about PR heads that have since merged: #70, #71, #74, #75 and #78 are merged,
 the ledger rows for them (N12, N16, N17, N22, N23 and D17 to D21) are
 **covered** (`docs/regression-ledger.md`), and the whole VM catalog passes
 (run 47327014197, 129 of 129, with `vm (vm-netwatch)`). B-27, which one of
-those sections calls open, was closed by #83 (`docs/bypasses.md`). B-22 is
-the one that stays open: a row of the bypass register (Medium; hostname
-proxies, proxy settings outside the listed files and a local DNS proxy's
-upstream configuration fail open, and are documented as such), not a row of
-this file.
+those sections calls open, was closed by #83 (`docs/bypasses.md`). Within this
+file nothing stays open; the bypass register (`docs/bypasses.md`) has 12 open
+rows, none of them High (`planarian-gym verification`: Medium B-4, B-8, B-9,
+B-10, B-18, B-19, B-22, B-23 and B-26; Low B-28, B-29 and B-30), and this file
+names one of them, B-22 (Medium; hostname proxies, proxy settings outside the
+listed files and a local DNS proxy's upstream configuration fail open, and are
+documented as such). Those rows are the register's, not rows of this file.
 
 ## Reviewer: P21 acceptance tests (#10), 2 Nov
 
