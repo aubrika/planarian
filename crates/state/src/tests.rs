@@ -585,3 +585,28 @@ fn the_fallback_stops_when_its_budget_is_spent() {
     tick(&fake, &mut a);
     assert_eq!(fake.w().observe_single_calls, 2, "5 s of 2.5 s commands is the whole budget");
 }
+
+/// One system unit whose batch fails is not asked again alone: the single
+/// command it would be asked is the one that just failed.
+#[test]
+fn a_single_failing_unit_is_not_asked_a_second_time() {
+    let fake = gym_world(MemStore::new(1 << 20));
+    let mut units = fixtures::gym_units();
+    let web = UnitId::service("gym-web");
+    units.retain(|u, _| *u == web);
+    let mut a = Assembler::new(Manifest { units, user_units: vec![] }, fixtures::canonical());
+    tick(&fake, &mut a);
+    {
+        let mut w = fake.w();
+        w.batch_poison.insert(web.clone());
+        w.observe_single_calls = 0;
+        w.observe_many_calls = 0;
+    }
+    let (s, _) = tick(&fake, &mut a);
+    assert!(matches!(s.units[&web].0, Observed::Unknown { .. }), "{:?}", s.units[&web].0);
+    let (single, many) = {
+        let w = fake.w();
+        (w.observe_single_calls, w.observe_many_calls)
+    };
+    assert_eq!((single, many), (0, 1), "the one unit is asked once, in the batch");
+}
