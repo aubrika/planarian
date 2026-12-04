@@ -1348,7 +1348,11 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
                 && on_host != Some(true)
                 && hold::failed(s, defs, &u)
                 && matches!(s.status(&u, defs), UnitStatus::Stopped | UnitStatus::Absent)
-                && self.running_now(&u)
+                // No budget left for the second look (or for a hold): defer,
+                // with no journal and no alarm for a unit that may be up; the
+                // next tick decides on a fresh read (a skipped call is not
+                // news).
+                && (self.hold_wait().is_none() || self.up_now(&u))
             {
                 continue;
             }
@@ -1449,10 +1453,19 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
     /// the hold and lift calls, and the lift waits for the next tick if it
     /// used the rest of it.
     fn running_now(&mut self, u: &UnitId) -> bool {
+        self.up_now(u) && self.hold_wait().is_some()
+    }
+
+    /// Whether systemd says the unit is Running at this moment (one call,
+    /// charged to the hold budget), whatever budget is left after it: for a
+    /// decision to act on what the tick read, which a start since then
+    /// (a release, systemd's own restart) has made stale. An unreadable
+    /// answer is not up.
+    fn up_now(&mut self, u: &UnitId) -> bool {
         let t0 = self.b.clock().boot_now();
-        let running = matches!(self.b.units().observe(u), Ok(Observed::Active));
+        let up = matches!(self.b.units().observe(u), Ok(Observed::Active));
         self.hold_spent(t0);
-        running && self.hold_wait().is_some()
+        up
     }
 
     /// Asks the host to lift a hold already journaled as lifted. A lift the
@@ -1903,6 +1916,16 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             }
             let was_up = matches!(self.prev_status.get(u), Some(UnitStatus::Running | UnitStatus::Degraded(_)));
             let now_down = matches!(st, UnitStatus::Failed(_) | UnitStatus::Stopped);
+            // A unit up at the last tick and read cleanly stopped now: the read
+            // came before the tick's probes, and a start since (a release,
+            // systemd's own restart) must not become an inferred override, a
+            // hold or a restart of a unit that is running (D29). Ask again;
+            // only a unit that is up now is let alone, and an unreadable
+            // answer takes the path below.
+            if was_up && st == UnitStatus::Stopped && self.up_now(u) {
+                current.insert(u.clone(), UnitStatus::Running);
+                continue;
+            }
             current.insert(u.clone(), st.clone());
             // The decision is the pure classifier's (U3; Kani: exec::kani).
             let facts = EndingFacts {

@@ -3079,6 +3079,77 @@ fn a_tool_that_started_after_the_tick_read_it_is_not_held_or_alarmed() {
     assert_eq!(alarms(&r), 1, "{:?}", r.core.notices);
 }
 
+/// The hold budget is spent before the second look (other units' hold calls
+/// took it): the daemon applies no hold of its own and journals nothing, with
+/// no alarm for a unit that may be up (a skipped call is not news); the next
+/// tick, with its own budget, decides on a fresh read.
+#[test]
+fn a_spent_hold_budget_defers_a_hold_without_journal_or_alarm() {
+    let web = UnitId::service("gym-web");
+    let alarms = |r: &Rig| r.core.notices.iter().filter(|n| **n == crate::hold::alarm(&web)).count();
+    for (up_now, name) in [(true, "a unit that started since the read"), (false, "a unit that is still down")] {
+        let mut r = rig_with_probeless_tool();
+        r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Bound;
+        // The tick's read: the unit is stopped, expected, protecting.
+        let (s, defs) = r.core.observe();
+        if up_now {
+            r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Active;
+        }
+        r.core.hold_left = Millis(0);
+        let applied = r.core.network_holds(&s, &defs);
+        assert!(!applied, "{name}");
+        assert_eq!(r.calls("hold(service:gym-web)"), 0, "{name}: a hold with no budget");
+        assert_eq!(alarms(&r), 0, "{name}: an alarm with no budget: {:?}", r.core.notices);
+        assert!(r.core.ledger().holds().is_empty(), "{name}: journaled with no budget");
+        // The next tick has its own budget and decides on a fresh read.
+        r.ticks(2);
+        assert_eq!(r.fake.w().held.contains(&web), !up_now, "{name}: {:?}", r.core.notices);
+        assert_eq!(alarms(&r), usize::from(!up_now), "{name}: {:?}", r.core.notices);
+    }
+}
+
+/// D29, the residue rule: a unit up at the last tick, read stopped now, and
+/// running again by the time the rule decides (a release, systemd's restart)
+/// is left alone: no inferred override, no hold, no restart. Still down, or
+/// not readable the second time: the path it always took.
+#[test]
+fn a_unit_that_started_after_the_tick_read_it_stopped_is_left_alone() {
+    let web = UnitId::service("gym-web");
+    let mut r = Rig::new();
+    r.ticks(3);
+    // Stopped outside Planarian, and up again right after the tick's read.
+    r.fake.w().stop_out_of_band(&web);
+    r.fake.w().set_after_observe.insert(web.clone(), Observed::Active);
+    r.ticks(1);
+    assert!(r.core.ledger().overrides.is_empty(), "inferred a stop for a running unit: {:?}", r.core.notices);
+    assert_eq!(r.calls("restart(service:gym-web)"), 0, "{:?}", r.core.notices);
+    r.ticks(5);
+    assert!(r.core.ledger().overrides.is_empty(), "{:?}", r.core.notices);
+    assert_eq!(r.calls("restart(service:gym-web)"), 0);
+    assert_eq!(r.status("service:gym-web"), UnitStatus::Running);
+    // Still down at the second look: the stop is inferred as before.
+    let mut r = Rig::new();
+    r.ticks(3);
+    r.fake.w().stop_out_of_band(&web);
+    r.ticks(1);
+    assert!(
+        r.core.ledger().overrides.iter().any(|o| o.unit == web) || r.calls("restart(service:gym-web)") > 0,
+        "{:?}",
+        r.core.notices
+    );
+    // The second look cannot be read: the same path.
+    let mut r = Rig::new();
+    r.ticks(3);
+    r.fake.w().stop_out_of_band(&web);
+    r.fake.w().unreadable_after_observe.insert(web.clone());
+    r.ticks(1);
+    assert!(
+        r.core.ledger().overrides.iter().any(|o| o.unit == web) || r.calls("restart(service:gym-web)") > 0,
+        "{:?}",
+        r.core.notices
+    );
+}
+
 /// The alarm for a hold the daemon finds already standing and the lift of
 /// that hold are never the same observation, even for a tool that is
 /// Running again by then (systemd restarted it before the daemon looked).
