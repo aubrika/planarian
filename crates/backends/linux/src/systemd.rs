@@ -203,7 +203,8 @@ pub fn observed_from(props: &BTreeMap<String, String>, now: Timestamp) -> Observ
         // A unit that ended and waits out its `RestartSec` is `activating`
         // with `SubState=auto-restart` (or `auto-restart-queued`, after the
         // timer fired while its restart job waits behind others; systemd's
-        // service.c maps both to `activating`): it is down, and it ended (the
+        // src/core/service.c `state_translation_table`, checked at systemd
+        // main 207c2c6, maps both to `activating`): it is down, and it ended (the
         // exit that sent it there is in `ExecMainStatus`), not starting. Read as
         // Failed, it is held and repaired as a failed unit is (the incident
         // manager defers to systemd within its restart policy, §13); read as
@@ -591,9 +592,10 @@ mod tests {
     }
 
     /// The mapping of every (ActiveState, SubState) pair a service can show
-    /// (systemd's service.c state table, HAND-WRITTEN from it, not captured:
-    /// the names are in 255's libsystemd-core, the pairing is from the source
-    /// as remembered, and the VM's systemd is the one to prove it) against an
+    /// (systemd's src/core/service.c `state_translation_table`, checked at
+    /// systemd main 207c2c6 and HAND-WRITTEN from it, not captured; the
+    /// substate names are also in 255's libsystemd-core, and the VM's systemd
+    /// proves the running version) against an
     /// independent table of what each must be read as: Failed for a unit that
     /// is down and waiting to restart, Transitioning only for one really
     /// starting, stopping, reloading or cleaning. Whatever `ExecMainStatus`
