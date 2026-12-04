@@ -3096,6 +3096,52 @@ fn a_network_tool_up_again_after_the_tick_read_it_is_not_held_by_the_residue_rul
     assert!(r.core.ledger().overrides.is_empty() && r.core.ledger().holds().is_empty());
 }
 
+/// §11: a Security unit stopped outside Planarian is alarmed whatever came
+/// after. The residue rule's second look does not let it off: up again at the
+/// second look, the stop is still alarmed (as a restart by systemd is, by its
+/// NRestarts), where a non-Security unit up again is left alone.
+#[test]
+fn a_security_unit_stopped_outside_planarian_is_alarmed_even_if_it_is_up_again() {
+    let sshd = UnitId::service("sshd");
+    let mut r = Rig::new();
+    r.ticks(3);
+    r.fake.w().stop_out_of_band(&sshd);
+    r.fake.w().set_after_observe.insert(sshd.clone(), Observed::Active);
+    r.ticks(1);
+    assert!(
+        r.core.notices.iter().any(|n| n.contains("sshd") && n.contains("security-sensitive, was stopped outside")),
+        "the §11 alarm is lost: {:?}",
+        r.core.notices
+    );
+}
+
+/// The residue rule's second looks have a budget of their own: they do not
+/// spend the tick's hold budget, which the holds and lifts that follow need (a
+/// mass stop, or one hung read, deferred every one of them), and once their
+/// own is spent a unit takes the path it took before the second look.
+#[test]
+fn the_residue_rules_second_looks_spend_their_own_budget_not_the_hold_budget() {
+    let mut r = Rig::new();
+    r.ticks(3);
+    let stopped: Vec<UnitId> =
+        ["gym-web", "gym-syncd", "gym-flap", "gym-restartful"].iter().map(|n| UnitId::service(n)).collect();
+    for u in &stopped {
+        r.fake.w().stop_out_of_band(u);
+    }
+    let (s, defs) = r.core.observe();
+    {
+        let mut w = r.fake.w();
+        w.observe_single_calls = 0;
+        w.command_cost = Millis::secs(3);
+    }
+    r.core.hold_left = HOLD_WAIT;
+    r.core.residue_left = RESIDUE_LOOK_WAIT;
+    r.core.residue(&s, &defs);
+    let looks = r.fake.w().observe_single_calls;
+    assert_eq!(r.core.hold_left, HOLD_WAIT, "the second looks spent the hold budget");
+    assert!((1..=2).contains(&looks), "looks within their own 5 s of 3 s reads: {looks}");
+}
+
 /// The second look only lets off a unit read stopped or absent. A unit read
 /// Failed was killed or crashed: its hold and its alarm stand even if systemd
 /// has restarted it by the time the hold step asks again (D25: the alarm is

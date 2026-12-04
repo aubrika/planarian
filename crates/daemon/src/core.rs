@@ -70,6 +70,11 @@ pub const CHAIN_CHECK_EVERY: Millis = Millis::secs(3600);
 /// asks for on a network tool's stop outside Planarian; past it the hold
 /// counts as held (fail closed) and its job goes on in the host.
 pub const HOLD_WAIT: Millis = Millis::secs(5);
+/// The residue rule's second looks (a unit it read stopped, asked again before
+/// it acts on that) share this much time a tick, apart from the hold budget:
+/// a mass stop, or one hung read, must not defer every hold and lift of the
+/// tick (D29). Spent, a unit takes the path it took before the second look.
+pub const RESIDUE_LOOK_WAIT: Millis = Millis::secs(5);
 /// §12d: how long a hold the host has not confirmed waits before it is
 /// asked for again (its job may still land meanwhile; the host is checked
 /// every tick).
@@ -279,6 +284,8 @@ pub struct Core<B: Backends + Clone, S: Store> {
     exec_flag_pending: BTreeMap<(UnitId, String, String), u64>,
     /// §12d: the end of this tick's hold budget (`hold_wait`).
     hold_left: Millis,
+    /// What is left of this tick's `RESIDUE_LOOK_WAIT`.
+    residue_left: Millis,
     /// Generation transactions withdrawn from `Built` for a rollback about to
     /// run (§12f, I6; owner decision, Nov 2), with when each began waiting,
     /// to prepare again once no generation transaction is active.
@@ -503,6 +510,7 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             exec_flagged: BTreeSet::new(),
             exec_flag_pending: BTreeMap::new(),
             hold_left: HOLD_WAIT,
+            residue_left: RESIDUE_LOOK_WAIT,
             withdrawn: vec![],
             earlier: BTreeMap::new(),
             touched: BTreeSet::new(),
@@ -1468,6 +1476,20 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
         up
     }
 
+    /// `up_now` for the residue rule: the same read, charged to its own
+    /// budget (`RESIDUE_LOOK_WAIT`) and not the hold budget, and not made at
+    /// all once that is spent (the unit then takes the path it took before).
+    fn look_again(&mut self, u: &UnitId) -> bool {
+        if self.residue_left.0 == 0 {
+            return false;
+        }
+        let t0 = self.b.clock().boot_now();
+        let up = matches!(self.b.units().observe(u), Ok(Observed::Active));
+        let took = self.b.clock().boot_now().0.saturating_sub(t0.0);
+        self.residue_left = Millis(self.residue_left.0.saturating_sub(took));
+        up
+    }
+
     /// Asks the host to lift a hold already journaled as lifted. A lift the
     /// host has not confirmed is noticed once, then retried quietly.
     fn lift_host(&mut self, u: &UnitId) {
@@ -1922,7 +1944,14 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             // hold or a restart of a unit that is running (D29). Ask again;
             // only a unit that is up now is let alone, and an unreadable
             // answer takes the path below.
-            if was_up && st == UnitStatus::Stopped && self.up_now(u) {
+            // Not a Security unit: §11 alarms its stop whatever came after (the
+            // read was true when it was made, and nothing was attested), as
+            // it does for one that systemd restarted (NRestarts).
+            if was_up
+                && st == UnitStatus::Stopped
+                && !def.sensitivity.contains(Sensitivity::Security)
+                && self.look_again(u)
+            {
                 current.insert(u.clone(), UnitStatus::Running);
                 continue;
             }
@@ -2248,6 +2277,7 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
         // §12d: all hold calls in this tick share one HOLD_WAIT, spent only
         // by the hold calls themselves (hold_wait).
         self.hold_left = HOLD_WAIT;
+        self.residue_left = RESIDUE_LOOK_WAIT;
         // I7's agent for an approval is needed only while the change is
         // parked; a cancelled, expired, invalidated or refused one leaves.
         // An approved one leaves `ex.parked` only inside `Executor::approve`,
