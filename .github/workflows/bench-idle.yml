@@ -11,10 +11,14 @@ name: Bench idle (CPU, memory, wakeups)
 #  - Cargo.toml, Cargo.lock, rust-toolchain*: dependency and build changes.
 #  - nix/*.nix: the module, package and units the node runs (nix/tests/ other
 #    than the bench files cannot change it).
+#  - share/**: canonical.json is installed and read by the daemon;
+#    nix/template/planarian/overrides.nix is the template users import (console.nix reads it).
 #  - flake.nix, flake.lock: nixpkgs and systemd versions.
 #  - nix/tests/bench*, this workflow: the measurement itself.
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "47 3 * * 1"  # weekly as well, so idle is measured on a schedule (rule 15)
   pull_request:
     paths:
       - "crates/**"
@@ -25,6 +29,8 @@ on:
       - "Cargo.lock"
       - "rust-toolchain*"
       - "nix/*.nix"
+      - "nix/template/planarian/overrides.nix"
+      - "share/**"
       - "nix/tests/bench*"
       - "flake.nix"
       - "flake.lock"

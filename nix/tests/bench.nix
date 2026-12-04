@@ -42,8 +42,9 @@
 { pkgs, self }:
 
 let
-  # Both jobs: the same node, so the idle figure is measured on the machine
-  # the game runs on (the game adds its packages and graphics).
+  # Both jobs: the same node (cores, memory, Planarian, the watched service),
+  # except that the game adds Xonotic, MangoHud, xvfb, mesa-demos and
+  # hardware.graphics, which the idle node does not have.
   node = extra: { pkgs, ... }: {
     imports = [ self.nixosModules.default ];
     services.planarian.enable = true;
@@ -207,9 +208,10 @@ in
     name = "planarian-bench-idle";
     # The report is a free-form dict; the driver's type checker cannot follow it.
     skipTypeCheck = true;
-    # Boot, a 120 s settle and 300 s of windows: well under an hour, even on a
-    # slow runner; the workflow's job timeout is longer than this.
-    globalTimeout = 3600;
+    # Boot, a 120 s settle and 300 s of windows: about ten minutes in the VM,
+    # so 30 minutes is a wide margin; the workflow's 60-minute job timeout
+    # leaves room beyond it for installing Nix and building the VM.
+    globalTimeout = 1800;
     nodes.machine = node { };
     testScript = common + idleMeasure + report + ''
       idle = report["idle"]
