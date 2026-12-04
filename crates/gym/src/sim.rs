@@ -709,10 +709,8 @@ impl Sim {
         }
     }
 
-    fn journal_reached(&self, state: &str) -> bool {
-        let l = self.ledger();
-        l.live.values().any(|t| t.path.iter().any(|p| p == state))
-            || l.terminal.values().any(|t| t.path.iter().any(|p| p == state))
+    fn journal_reached(&self, state: &str, transition: Option<&str>) -> bool {
+        crate::check::journal_reached_in(&self.ledger(), state, transition)
     }
 
     /// Pre-scan the steps. Transactions run synchronously here, so a step
@@ -1003,7 +1001,8 @@ impl Sim {
             "wait" => match s.get("for") {
                 Some(T::Table(t)) if t.contains_key("journal") => {
                     let state = t["journal"].as_str().unwrap_or("").to_string();
-                    self.until(Millis::secs(1800), |sim| sim.journal_reached(&state));
+                    let transition = t.get("transition").and_then(T::as_str).map(String::from);
+                    self.until(Millis::secs(1800), |sim| sim.journal_reached(&state, transition.as_deref()));
                 }
                 Some(v) => {
                     let d = dur(v).ok_or_else(|| Unsupported(format!("wait {v}")))?;
