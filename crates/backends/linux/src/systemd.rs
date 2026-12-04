@@ -59,29 +59,45 @@ pub fn ending_from(props: &BTreeMap<String, String>) -> Option<Ending> {
     }
 }
 
-/// `systemctl show --property=Id,… a.service b.service`: one block of
+/// `systemctl show --property=Id,Names,… a.service b.service`: one block of
 /// `Key=value` lines per unit, blocks separated by a blank line, in no
-/// promised order, so matched by `Id`. Per requested name: its properties,
-/// or why they are not known: absent from the output, named by more than one
-/// block, or a block that cannot be read (no `Id`) is an error, never a
-/// guess.
+/// promised order. systemd names a unit's primary name `Id` and lists its
+/// aliases only in `Names`, so a block answers for a requested name that is
+/// its `Id` or any of its `Names` (whole names). The blocks that answer for
+/// `name`, each distinct one once (a unit named twice, by alias and by
+/// primary name, prints two identical blocks: one unit).
+fn claims<'a>(blocks: &'a [BTreeMap<String, String>], name: &str) -> Vec<&'a BTreeMap<String, String>> {
+    let mut out: Vec<&BTreeMap<String, String>> = vec![];
+    for b in blocks {
+        let answers = b.get("Id").is_some_and(|id| id == name)
+            || b.get("Names").is_some_and(|ns| ns.split_whitespace().any(|x| x == name));
+        if answers && !out.contains(&b) {
+            out.push(b);
+        }
+    }
+    out
+}
+
+/// Per requested name: its properties, or why they are not known: absent from
+/// the output, claimed by more than one distinct block, or (in an output with
+/// a block that has no `Id`) not accounted for, is an error, never a guess.
 pub fn parse_show_many(text: &str, names: &[String]) -> Vec<Result<BTreeMap<String, String>, String>> {
-    let mut by_id: BTreeMap<String, Vec<BTreeMap<String, String>>> = BTreeMap::new();
+    let mut blocks: Vec<BTreeMap<String, String>> = vec![];
     let mut unreadable = 0;
     for block in text.split("\n\n").map(str::trim).filter(|b| !b.is_empty()) {
         let props = parse_show(block);
         match props.get("Id") {
-            Some(id) if !id.is_empty() => by_id.entry(id.clone()).or_default().push(props),
+            Some(id) if !id.is_empty() => blocks.push(props),
             _ => unreadable += 1,
         }
     }
     names
         .iter()
-        .map(|n| match by_id.get(n).map(Vec::as_slice) {
-            Some([one]) => Ok(one.clone()),
-            Some(_) => Err(format!("{n}: more than one block in systemctl show's output")),
-            None if unreadable > 0 => Err(format!("{n}: not in the output (a block had no Id)")),
-            None => Err(format!("{n}: not in systemctl show's output")),
+        .map(|n| match claims(&blocks, n).as_slice() {
+            [one] => Ok((*one).clone()),
+            [] if unreadable > 0 => Err(format!("{n}: not in the output (a block had no Id)")),
+            [] => Err(format!("{n}: not in systemctl show's output")),
+            _ => Err(format!("{n}: more than one block in systemctl show's output")),
         })
         .collect()
 }
@@ -93,7 +109,7 @@ pub fn parse_show_many(text: &str, names: &[String]) -> Vec<Result<BTreeMap<Stri
 pub fn observe_many_args(names: &[String]) -> Vec<String> {
     let mut args = vec![
         "show".to_string(),
-        "--property=Id,LoadState,ActiveState,SubState,ExecMainStatus,Result,ExecMainCode".to_string(),
+        "--property=Id,Names,LoadState,ActiveState,SubState,ExecMainStatus,Result,ExecMainCode".to_string(),
         "--".to_string(),
     ];
     args.extend(names.iter().cloned());
@@ -108,29 +124,26 @@ pub fn auto_restarts_args(names: &[String]) -> Vec<String> {
     args
 }
 
-/// `auto_restarts_many` from the command's result. systemd reports a unit's
-/// primary name as `Id` and its aliases only in `Names`, so a block answers
-/// for a requested name that is its `Id` or any of its `Names`. A name that
-/// no block answers for, or more than one block does, a failed command, or a
+/// `auto_restarts_many` from the command's result. A name that no block
+/// answers for, or more than one distinct block does, a failed command, or a
 /// count that is not a number is `None` for that unit, as `auto_restarts`
-/// gives for it alone.
+/// gives for it alone (aliases and twice-named units as for `parse_show_many`).
 pub fn auto_restarts_from(names: &[String], ok: bool, stdout: &str) -> Vec<Option<u32>> {
     if !ok {
         return names.iter().map(|_| None).collect();
     }
-    let blocks: Vec<BTreeMap<String, String>> =
-        stdout.split("\n\n").map(str::trim).filter(|b| !b.is_empty()).map(parse_show).collect();
+    let blocks: Vec<BTreeMap<String, String>> = stdout
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(parse_show)
+        .filter(|b| b.get("Id").is_some_and(|id| !id.is_empty()))
+        .collect();
     names
         .iter()
-        .map(|n| {
-            let mut answering = blocks.iter().filter(|b| {
-                b.get("Id").is_some_and(|id| id == n)
-                    || b.get("Names").is_some_and(|ns| ns.split_whitespace().any(|x| x == n))
-            });
-            match (answering.next(), answering.next()) {
-                (Some(b), None) => b.get("NRestarts").and_then(|c| c.trim().parse().ok()),
-                _ => None,
-            }
+        .map(|n| match claims(&blocks, n).as_slice() {
+            [b] => b.get("NRestarts").and_then(|c| c.trim().parse().ok()),
+            _ => None,
         })
         .collect()
 }
@@ -187,6 +200,19 @@ pub fn observed_from(props: &BTreeMap<String, String>, now: Timestamp) -> Observ
     match get("ActiveState") {
         "active" => Observed::Active,
         "failed" => Observed::Failed(Reason::ExitCode(get("ExecMainStatus").parse().unwrap_or(1))),
+        // A unit that ended and waits out its `RestartSec` is `activating`
+        // with `SubState=auto-restart` (or `auto-restart-queued`, after the
+        // timer fired while its restart job waits behind others; systemd's
+        // src/core/service.c `state_translation_table`, checked at systemd
+        // main 207c2c6, maps both to `activating`): it is down, and it ended (the
+        // exit that sent it there is in `ExecMainStatus`), not starting. Read as
+        // Failed, it is held and repaired as a failed unit is (the incident
+        // manager defers to systemd within its restart policy, §13); read as
+        // Transitioning it would pass for a start (D29's second look) and a
+        // crashed network tool would go unheld for its whole restart delay.
+        "activating" if matches!(get("SubState"), "auto-restart" | "auto-restart-queued") => {
+            Observed::Failed(Reason::ExitCode(get("ExecMainStatus").parse().unwrap_or(1)))
+        }
         "inactive" | "dead" => Observed::Bound,
         "activating" | "deactivating" | "reloading" | "refreshing" | "maintenance" => {
             Observed::Transitioning { from: Box::new(Observed::Bound), since: now }
@@ -565,6 +591,94 @@ mod tests {
         }
     }
 
+    /// The mapping of every (ActiveState, SubState) pair a service can show
+    /// (systemd's src/core/service.c `state_translation_table`, checked at
+    /// systemd main 207c2c6 and HAND-WRITTEN from it, not captured; the
+    /// substate names are also in 255's libsystemd-core, and the VM's systemd
+    /// proves the running version) against an
+    /// independent table of what each must be read as: Failed for a unit that
+    /// is down and waiting to restart, Transitioning only for one really
+    /// starting, stopping, reloading or cleaning. Whatever `ExecMainStatus`
+    /// and other properties come with it, and for any other ActiveState the
+    /// answer is Unknown, never a guess.
+    mod mapping_props {
+        use super::super::{observed_from, parse_show};
+        use planarian_schema::{Observed, Reason, Timestamp};
+        use proptest::prelude::*;
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Class {
+            Active,
+            Failed,
+            Bound,
+            Transitioning,
+        }
+        const TABLE: &[(&str, &str, Class)] = &[
+            ("active", "running", Class::Active),
+            ("active", "exited", Class::Active),
+            ("reloading", "reload", Class::Transitioning),
+            ("reloading", "reload-signal", Class::Transitioning),
+            ("reloading", "reload-notify", Class::Transitioning),
+            ("activating", "condition", Class::Transitioning),
+            ("activating", "start-pre", Class::Transitioning),
+            ("activating", "start", Class::Transitioning),
+            ("activating", "start-post", Class::Transitioning),
+            ("deactivating", "stop", Class::Transitioning),
+            ("deactivating", "stop-watchdog", Class::Transitioning),
+            ("deactivating", "stop-sigterm", Class::Transitioning),
+            ("deactivating", "stop-sigkill", Class::Transitioning),
+            ("deactivating", "stop-post", Class::Transitioning),
+            ("deactivating", "final-watchdog", Class::Transitioning),
+            ("deactivating", "final-sigterm", Class::Transitioning),
+            ("deactivating", "final-sigkill", Class::Transitioning),
+            ("failed", "failed", Class::Failed),
+            ("inactive", "dead", Class::Bound),
+            ("inactive", "dead-before-auto-restart", Class::Bound),
+            ("failed", "failed-before-auto-restart", Class::Failed),
+            ("inactive", "dead-resources-pinned", Class::Bound),
+            ("activating", "auto-restart", Class::Failed),
+            ("activating", "auto-restart-queued", Class::Failed),
+            ("maintenance", "cleaning", Class::Transitioning),
+        ];
+
+        proptest! {
+            #![proptest_config(ProptestConfig { cases: 300, failure_persistence: None, ..ProptestConfig::default() })]
+
+            #[test]
+            fn every_service_state_pair_reads_as_the_table_says(
+                row in 0..TABLE.len(),
+                status in prop::option::of(0u32..256),
+            ) {
+                let (active, sub, class) = TABLE[row];
+                let st = status.map(|n| format!("ExecMainStatus={n}\n")).unwrap_or_default();
+                let got = observed_from(
+                    &parse_show(&format!("LoadState=loaded\nActiveState={active}\nSubState={sub}\n{st}")),
+                    Timestamp(0),
+                );
+                let ok = match (class, &got) {
+                    (Class::Active, Observed::Active) | (Class::Bound, Observed::Bound) => true,
+                    (Class::Failed, Observed::Failed(Reason::ExitCode(n))) => *n == status.unwrap_or(1) as i32,
+                    (Class::Transitioning, Observed::Transitioning { .. }) => true,
+                    _ => false,
+                };
+                prop_assert!(ok, "{active}/{sub}: want {class:?}, got {got:?}");
+            }
+
+            #[test]
+            fn an_unknown_active_state_is_unknown_whatever_the_substate(
+                active in "[a-z]{3,10}",
+                sub in "[a-z-]{0,20}",
+            ) {
+                prop_assume!(!TABLE.iter().any(|r| r.0 == active));
+                let got = observed_from(
+                    &parse_show(&format!("LoadState=loaded\nActiveState={active}\nSubState={sub}\n")),
+                    Timestamp(0),
+                );
+                prop_assert!(matches!(got, Observed::Unknown { .. }), "{active}/{sub}: {got:?}");
+            }
+        }
+    }
+
     /// A multi-unit `systemctl show` (three units, a blank line between),
     /// HAND-WRITTEN from systemd's documented output, not captured: the
     /// format itself is proven against the real command by vm-netsec
@@ -672,9 +786,13 @@ ExecMainStatus=0
         assert_eq!(auto_restarts_from(&ns, true, text), vec![None, Some(0), Some(2), None]);
         assert_eq!(auto_restarts_from(&ns, false, text), vec![None; 4]);
         assert_eq!(auto_restarts_from(&[], true, ""), Vec::<Option<u32>>::new());
-        // Two blocks for one name are an error for that name, not the first.
+        // Two different blocks for one name are an error for that name, not
+        // the first; the same block twice (a unit named by alias and by
+        // primary name) is one unit.
         let twice = "Id=a.service\nNames=a.service\nNRestarts=1\n\nId=a.service\nNames=a.service\nNRestarts=5\n";
         assert_eq!(auto_restarts_from(&names(&["a.service"]), true, twice), vec![None]);
+        let same = "Id=s.service\nNames=s.service t.service\nNRestarts=4\n\nId=s.service\nNames=s.service t.service\nNRestarts=4\n";
+        assert_eq!(auto_restarts_from(&names(&["s.service", "t.service"]), true, same), vec![Some(4), Some(4)]);
     }
 
     /// An alias answers with its unit's count (the per-unit call does), where
@@ -708,6 +826,76 @@ ExecMainStatus=0
         // A requested name that contains a block's Id is not that block's.
         let short = "Id=a.service\nNames=a.service\nNRestarts=1\n";
         assert_eq!(auto_restarts_from(&names(&["ba.service"]), true, short), vec![None]);
+    }
+
+    /// `observe_many` finds a unit by an alias too (`Names`), as the per-unit
+    /// `observe` does: a manifest unit named by an alias got an error from the
+    /// batch where `observe` gives its real state. A unit named twice (by
+    /// alias and by primary name) prints two identical blocks: one unit, and
+    /// both names resolve; two different blocks for one name are an error. A
+    /// name that is only part of another unit's name is not answered by it.
+    #[test]
+    fn observe_many_finds_a_unit_by_an_alias_and_matches_whole_names() {
+        let text = "Id=sshd.service\nNames=sshd.service ssh.service\nLoadState=loaded\nActiveState=active\nSubState=running\n\nId=ba.service\nNames=ba.service\nLoadState=loaded\nActiveState=failed\nExecMainStatus=3\n";
+        let ns = names(&["ssh.service", "sshd.service", "ba.service", "a.service"]);
+        let got = observe_many_from(&ns, true, text, "", Timestamp(0));
+        assert_eq!(got[0].0, Ok(Observed::Active), "an alias answers with its unit's state");
+        assert_eq!(got[1].0, Ok(Observed::Active));
+        assert!(matches!(got[2].0, Ok(Observed::Failed(_))));
+        assert!(matches!(&got[3].0, Err(Outcome::Unknown(w)) if w.contains("a.service")), "{:?}", got[3]);
+        // Twice: the same block twice is one unit.
+        let one =
+            "Id=sshd.service\nNames=sshd.service ssh.service\nLoadState=loaded\nActiveState=active\nSubState=running\n";
+        let twice = format!("{one}\n{one}");
+        let got = observe_many_from(&names(&["ssh.service", "sshd.service"]), true, &twice, "", Timestamp(0));
+        assert!(got.iter().all(|(o, _)| *o == Ok(Observed::Active)), "{got:?}");
+        // Two different blocks claiming one name are not guessed between.
+        let clash = "Id=a.service\nNames=a.service b.service\nLoadState=loaded\nActiveState=active\n\nId=b.service\nNames=b.service\nLoadState=loaded\nActiveState=failed\n";
+        let got = observe_many_from(&names(&["a.service", "b.service"]), true, clash, "", Timestamp(0));
+        assert_eq!(got[0].0, Ok(Observed::Active));
+        assert!(matches!(&got[1].0, Err(Outcome::Unknown(w)) if w.contains("more than one")), "{:?}", got[1]);
+    }
+
+    /// A crashed unit waiting out its `RestartSec` is `ActiveState=activating`
+    /// with `SubState=auto-restart`: down, so Failed (held and repaired as a
+    /// failed unit is), never Transitioning, which D29's second look takes for
+    /// a start (§12d: a crashed VPN with Restart=on-failure must be held for
+    /// its whole restart delay). A start (`SubState=start`, `start-pre`) and
+    /// `deactivating` stay Transitioning. The same through the batch.
+    #[test]
+    fn a_unit_waiting_to_restart_is_failed_and_one_starting_is_transitioning() {
+        let o = |s: &str| observed_from(&parse_show(s), Timestamp(0));
+        assert_eq!(
+            o("LoadState=loaded\nActiveState=activating\nSubState=auto-restart\nExecMainStatus=9\n"),
+            Observed::Failed(Reason::ExitCode(9))
+        );
+        assert_eq!(
+            o("LoadState=loaded\nActiveState=activating\nSubState=auto-restart\n"),
+            Observed::Failed(Reason::ExitCode(1)),
+            "no ExecMainStatus: the same default as a failed unit's"
+        );
+        assert_eq!(
+            o("LoadState=loaded\nActiveState=activating\nSubState=auto-restart-queued\nExecMainStatus=7\n"),
+            Observed::Failed(Reason::ExitCode(7)),
+            "the restart job queued behind others: still down"
+        );
+        for sub in ["start", "start-pre", "start-post"] {
+            assert!(
+                matches!(
+                    o(&format!("LoadState=loaded\nActiveState=activating\nSubState={sub}\n")),
+                    Observed::Transitioning { .. }
+                ),
+                "{sub}"
+            );
+        }
+        assert!(matches!(
+            o("LoadState=loaded\nActiveState=deactivating\nSubState=stop-sigterm\n"),
+            Observed::Transitioning { .. }
+        ));
+        let text = "Id=vpn.service\nNames=vpn.service\nLoadState=loaded\nActiveState=activating\nSubState=auto-restart\nExecMainStatus=1\n\nId=web.service\nNames=web.service\nLoadState=loaded\nActiveState=activating\nSubState=start\n";
+        let got = observe_many_from(&names(&["vpn.service", "web.service"]), true, text, "", Timestamp(0));
+        assert_eq!(got[0].0, Ok(Observed::Failed(Reason::ExitCode(1))));
+        assert!(matches!(got[1].0, Ok(Observed::Transitioning { .. })));
     }
 
     #[test]

@@ -150,13 +150,17 @@ impl SessionBackend for Logind {
     /// Do Not Disturb signals have no session-independent source yet.)
     fn foreground(&self) -> Vec<String> {
         let Ok(sessions) = self.sessions() else { return vec![] };
+        self.foreground_in(&sessions)
+    }
+
+    fn foreground_in(&self, sessions: &[SessionInfo]) -> Vec<String> {
         sessions
-            .into_iter()
+            .iter()
             .filter(|s| s.establishes() && s.active && s.seat.is_some())
             .filter(|s| {
                 self.session_comms(s).is_some_and(|c| c.iter().any(|n| n == "gamescope")) || gamemode_clients(s.uid) > 0
             })
-            .map(|s| s.id)
+            .map(|s| s.id.clone())
             .collect()
     }
 }
