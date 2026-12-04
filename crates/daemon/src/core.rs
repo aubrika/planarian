@@ -1482,7 +1482,7 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
         if self.hold_wait().is_none() {
             return self.hold_deferred.insert(u.clone());
         }
-        if self.up_now(u) {
+        if self.started_now(u) {
             self.hold_deferred.remove(u);
             return true;
         }
@@ -1501,6 +1501,20 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
         up
     }
 
+    /// `up_now` for a unit the tick read stopped (or absent): up, or starting.
+    /// Having read it inactive, a second read of `activating` can only be a
+    /// start since (a unit does not go from inactive to `deactivating`), and
+    /// the start landing between the tick's read and this look must not be
+    /// held or alarmed as a stop (vm-netsec, gating catalog 47264085760: the
+    /// look fell in the 0.4 s a unit was activating). A Transitioning read
+    /// still justifies no hold. An unreadable answer is not started.
+    fn started_now(&mut self, u: &UnitId) -> bool {
+        let t0 = self.b.clock().boot_now();
+        let started = matches!(self.b.units().observe(u), Ok(Observed::Active | Observed::Transitioning { .. }));
+        self.hold_spent(t0);
+        started
+    }
+
     /// `up_now` for the residue rule: the same read, charged to its own
     /// budget (`RESIDUE_LOOK_WAIT`) and not the hold budget, and not made at
     /// all once that is spent (the unit then takes the path it took before).
@@ -1509,7 +1523,7 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             return false;
         }
         let t0 = self.b.clock().boot_now();
-        let up = matches!(self.b.units().observe(u), Ok(Observed::Active));
+        let up = matches!(self.b.units().observe(u), Ok(Observed::Active | Observed::Transitioning { .. }));
         let took = self.b.clock().boot_now().0.saturating_sub(t0.0);
         self.residue_left = Millis(self.residue_left.0.saturating_sub(took));
         up

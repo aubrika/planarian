@@ -3066,6 +3066,18 @@ fn a_tool_that_started_after_the_tick_read_it_is_not_held_or_alarmed() {
     r.ticks(5);
     assert_eq!(r.calls("hold(service:gym-web)"), 0);
     assert_eq!(alarms(&r), 0, "{:?}", r.core.notices);
+    // Starting at the second look (activating: the start landed between the
+    // tick's read and the look, vm-netsec in the gating catalog 47264085760:
+    // a unit started by hand after an attested stop, looked at in the 0.4 s it
+    // was activating): the same, no hold and no alarm. Read stopped first, an
+    // `activating` read can only be a start.
+    let mut r = down();
+    let activating = Observed::Transitioning { from: Box::new(Observed::Bound), since: Timestamp(0) };
+    r.fake.w().set_after_observe.insert(web.clone(), activating);
+    r.ticks(1);
+    assert_eq!(r.calls("hold(service:gym-web)"), 0, "held a unit that was starting: {:?}", r.core.notices);
+    assert_eq!(alarms(&r), 0, "{:?}", r.core.notices);
+    assert!(!r.fake.w().held.contains(&web) && r.core.ledger().holds().is_empty());
     // Still down at the second look: held, alarmed once.
     let mut r = down();
     r.ticks(1);
@@ -3086,6 +3098,21 @@ fn a_tool_that_started_after_the_tick_read_it_is_not_held_or_alarmed() {
 #[test]
 fn a_network_tool_up_again_after_the_tick_read_it_is_not_held_by_the_residue_rule() {
     let web = UnitId::service("gym-web");
+    // (Starting at the second look is let off too: activating after a read of
+    // stopped is a start.)
+    for second in [Observed::Active, Observed::Transitioning { from: Box::new(Observed::Bound), since: Timestamp(0) }] {
+        let mut r = rig_with_network_tool(true, true);
+        r.ticks(3);
+        r.fake.w().stop_out_of_band(&web);
+        r.fake.w().set_after_observe.insert(web.clone(), second.clone());
+        r.ticks(1);
+        assert_eq!(
+            r.calls("hold(service:gym-web)"),
+            0,
+            "residue held a unit that was {second:?}: {:?}",
+            r.core.notices
+        );
+    }
     let mut r = rig_with_network_tool(true, true);
     r.ticks(3);
     r.fake.w().stop_out_of_band(&web);
