@@ -4325,10 +4325,14 @@ mod unmanaged_tools {
                 w.auto_restarts_commands = 0;
                 w.observe_counts.clear();
                 w.observe_many_calls = 0;
+                w.observe_single_calls = 0;
             }
             r.ticks(10);
             let (asked, commands, observes, many) = {
                 let w = r.fake.w();
+                // Every unit's state is asked of systemd in a batch: no
+                // single-unit command in an idle tick.
+                assert_eq!(w.observe_single_calls, 0, "{instances} instances: single-unit observe commands");
                 (
                     w.auto_restarts_asked.clone(),
                     w.auto_restarts_commands,
@@ -4345,10 +4349,13 @@ mod unmanaged_tools {
         assert!(base.len() >= 3, "several Security services are asked: {base:?}");
         // What a tick spawns per unmanaged instance is capped by the
         // rotation: past 8 instances, per-unit observes and `observe_many`
-        // commands are flat (at most one command a tick here), whatever the
+        // commands are flat (at most two commands a tick here), whatever the
         // count (prop-auditor, #106: the class of this regression).
         let (_, observes_8, many_8) = asked(8);
-        assert!(many_8 <= 10, "at most one observe_many a tick: {many_8} in 10");
+        assert!(
+            many_8 <= 20,
+            "at most two observe_many a tick (the manifest's units, the unmanaged rotation): {many_8} in 10"
+        );
         for n in [1usize, 8, 40, 100] {
             let (got, observes, many) = asked(n);
             if n >= 8 {

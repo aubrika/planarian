@@ -236,43 +236,63 @@ impl Assembler {
         }
     }
 
-    fn observe_unit<B: Backends>(
+    /// What the daemon itself can say of a unit without asking systemd: a
+    /// device, a filesystem, an external declaration, a session-bound unit.
+    /// `None` when systemd is to be asked.
+    fn local_observation<B: Backends>(
         &mut self,
         b: &B,
         def: &UnitDef,
         devices: &BTreeMap<UnitId, Option<DriverRef>>,
-    ) -> Observed {
+    ) -> Option<Observed> {
         let id = &def.id;
         let now = b.clock().now();
         if id.kind == UnitKind::Device {
             if id.name.starts_with("fs-") {
-                return Observed::Active; // a mounted filesystem; its probe judges space
+                return Some(Observed::Active); // a mounted filesystem; its probe judges space
             }
-            return match devices.get(id) {
+            return Some(match devices.get(id) {
                 None => Observed::Absent,
                 Some(None) => Observed::Detected,
                 Some(Some(d)) => {
                     self.known_drivers.insert(id.clone(), d.clone());
                     Observed::Bound
                 }
-            };
+            });
         }
         if id.name.starts_with("external:") {
-            return Observed::Active; // nothing local to observe; its probes decide
+            return Some(Observed::Active); // nothing local to observe; its probes decide
         }
         if let Some((target, within)) = def.probes.iter().find_map(|p| match &p.kind {
             ProbeKind::SessionTarget { target, within } => Some((target.clone(), *within)),
             _ => None,
         }) {
-            return match self.session_of(id) {
+            return Some(match self.session_of(id) {
                 Some(s) => self.observe_session_target(b, &target, within, now, s),
                 None => Observed::Absent,
-            };
+            });
         }
-        match b.units().observe(id) {
-            Ok(o) => o,
-            Err(e) => Observed::Unknown { since: now, reason: format!("backend: {e:?}") },
+        None
+    }
+
+    /// What systemd says of these units: one command for the system units
+    /// (`observe_many`), the others (a user manager's) one at a time. A unit
+    /// whose answer could not be read is `Unknown`, never guessed.
+    fn observe_in_systemd<B: Backends>(&self, b: &B, ids: &[UnitId]) -> BTreeMap<UnitId, Observed> {
+        let mut out = BTreeMap::new();
+        let (system, other): (Vec<&UnitId>, Vec<&UnitId>) = ids.iter().partition(|u| u.scope == Scope::System);
+        let since = b.clock().now();
+        let unknown = |e: planarian_schema::Outcome| Observed::Unknown { since, reason: format!("backend: {e:?}") };
+        if !system.is_empty() {
+            let ids: Vec<UnitId> = system.into_iter().cloned().collect();
+            for (id, (r, _)) in ids.iter().zip(b.units().observe_many(&ids)) {
+                out.insert(id.clone(), r.unwrap_or_else(unknown));
+            }
         }
+        for id in other {
+            out.insert(id.clone(), b.units().observe(id).unwrap_or_else(unknown));
+        }
+        out
     }
 
     /// The logind session a session-bound unit instance belongs to.
@@ -366,7 +386,7 @@ impl Assembler {
             conditions.insert(Condition::SessionEstablished { uid: Some(s.uid), seated: s.seat.is_some() });
         }
         // §10 quiet mode: foreground work in a live session.
-        for sid in b.sessions().foreground() {
+        for sid in b.sessions().foreground_in(&self.sessions) {
             if self.sessions.iter().any(|s| s.id == sid && s.establishes()) {
                 conditions.insert(Condition::Foreground { session: sid });
             }
@@ -386,9 +406,20 @@ impl Assembler {
 
         let defs = self.defs();
         let mut observed: BTreeMap<UnitId, Observed> = BTreeMap::new();
+        // What is local first, then every other unit in one command (a
+        // process per unit, every tick, was the idle budget's, SPEC §21).
+        let mut ask: Vec<UnitId> = vec![];
         for def in defs.values() {
-            let o = self.observe_unit(b, def, &devices);
-            match &o {
+            match self.local_observation(b, def, &devices) {
+                Some(o) => {
+                    observed.insert(def.id.clone(), o);
+                }
+                None => ask.push(def.id.clone()),
+            }
+        }
+        observed.extend(self.observe_in_systemd(b, &ask));
+        for def in defs.values() {
+            match &observed[&def.id] {
                 Observed::Failed(_) => {
                     self.failed_since.entry(def.id.clone()).or_insert(now);
                 }
@@ -396,7 +427,6 @@ impl Assembler {
                     self.failed_since.remove(&def.id);
                 }
             }
-            observed.insert(def.id.clone(), o);
         }
 
         // Probes that are due. SystemdActive and SessionTarget are answered here;

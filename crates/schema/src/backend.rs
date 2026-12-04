@@ -377,6 +377,11 @@ pub trait SessionBackend {
     fn foreground(&self) -> Vec<String> {
         vec![]
     }
+    /// `foreground` given the sessions the caller has just listed, so a tick
+    /// lists them once (the default lists them again).
+    fn foreground_in(&self, _sessions: &[SessionInfo]) -> Vec<String> {
+        self.foreground()
+    }
 }
 
 /// The core-owned runtime-settable options (§12a).

@@ -384,3 +384,71 @@ fn a_reobserve_runs_a_measurement_probe_only_once_its_per_has_passed() {
     let s = tick(&fake, &mut a).0;
     assert_eq!(at(&s), fake.w().now, "a re-observe past per did not run it");
 }
+
+/// A tick asks systemd about the manifest's units in one command, not one each
+/// (a process per unit per tick was the idle budget's, SPEC §21), and what it
+/// finds is what asking each alone finds. A unit whose answer cannot be read is
+/// Unknown for that unit alone, never guessed (rule 21).
+#[test]
+fn a_tick_asks_systemd_about_all_the_units_in_one_command() {
+    let (fake, mut a) = rig();
+    tick(&fake, &mut a);
+    let alone = {
+        let (s, defs) = tick(&fake, &mut a);
+        defs.keys().map(|u| (u.clone(), s.units[u].0.clone())).collect::<std::collections::BTreeMap<_, _>>()
+    };
+    {
+        let mut w = fake.w();
+        w.observe_single_calls = 0;
+        w.observe_many_calls = 0;
+        w.observe_counts.clear();
+    }
+    let (s, defs) = tick(&fake, &mut a);
+    let (single, many, asked) = {
+        let w = fake.w();
+        (w.observe_single_calls, w.observe_many_calls, w.observe_counts.values().sum::<u64>())
+    };
+    assert_eq!(single, 0, "no unit is asked alone");
+    assert_eq!(many, 1, "one command for the system units");
+    assert!(asked >= 2, "and it covers several units: {asked}");
+    for (u, o) in &alone {
+        assert_eq!(&s.units[u].0, o, "{u}: batched reads what asking alone reads");
+    }
+    // One unit's answer cannot be read: Unknown for it, the others as before.
+    let web = UnitId::service("gym-web");
+    fake.w().observe_fails.insert(web.clone());
+    let (s, _) = tick(&fake, &mut a);
+    assert!(matches!(s.units[&web].0, Observed::Unknown { .. }), "{:?}", s.units[&web].0);
+    for (u, o) in alone.iter().filter(|(u, _)| **u != web) {
+        assert_eq!(&s.units[u].0, o, "{u} is unaffected");
+    }
+    assert!(defs.contains_key(&web));
+}
+
+/// A tick lists logind's sessions once (`loginctl list-sessions` is a process
+/// each; `foreground` listed them again): the foreground check works on the
+/// sessions the tick has.
+#[test]
+fn a_tick_lists_the_sessions_once() {
+    let (fake, mut a) = rig();
+    tick(&fake, &mut a);
+    fake.w().session_lists = 0;
+    for _ in 0..5 {
+        tick(&fake, &mut a);
+    }
+    assert_eq!(fake.w().session_lists, 5, "one listing a tick");
+    // The foreground check still sees a live session's foreground work.
+    fake.w().sessions.push(SessionInfo {
+        id: "c1".into(),
+        uid: 1000,
+        class: "user".into(),
+        seat: Some("seat0".into()),
+        remote: false,
+        active: true,
+        idle: false,
+        created: Timestamp(0),
+    });
+    fake.w().foreground.insert("c1".into());
+    let (s, _) = tick(&fake, &mut a);
+    assert!(s.conditions.contains(&Condition::Foreground { session: "c1".into() }), "{:?}", s.conditions);
+}
