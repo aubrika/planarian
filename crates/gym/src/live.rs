@@ -1195,9 +1195,10 @@ fn run_step(cfg: &FileConfig, st: &T, actor: &str) -> Result<(), String> {
                     return Err(format!("wait for a notice: {want:?}"));
                 }
                 let until = Instant::now() + Duration::from_secs(1800);
-                while !sh(&format!("journalctl -b -u planariad -o cat --no-pager | grep -qF -- '{want}'"))
-                    && Instant::now() < until
-                {
+                while !sh(&format!("journalctl -b -u planariad -o cat --no-pager | grep -qF -- '{want}'")) {
+                    if Instant::now() >= until {
+                        return Err(format!("no notice \"{want}\" within 30 minutes"));
+                    }
                     std::thread::sleep(Duration::from_secs(5));
                 }
             }
