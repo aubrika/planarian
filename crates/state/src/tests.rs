@@ -522,3 +522,66 @@ fn the_fallback_after_a_failing_batch_is_bounded() {
         "units not reached stay Unknown"
     );
 }
+
+/// A user manager's units are asked one at a time, and only they: the real
+/// `observe_many` asks one by one for its whole list if any unit in it is not
+/// a system unit, so the partition keeps the system units in one command
+/// (the idle budget again, SPEC §21).
+#[test]
+fn a_user_unit_is_asked_alone_and_no_system_unit_is() {
+    let (fake, mut a) = rig();
+    fake.w().sessions.push(SessionInfo {
+        id: "c1".into(),
+        uid: 1000,
+        class: "user".into(),
+        seat: Some("seat0".into()),
+        remote: false,
+        active: true,
+        idle: false,
+        created: Timestamp(0),
+    });
+    tick(&fake, &mut a);
+    {
+        let mut w = fake.w();
+        w.observe_single_calls = 0;
+        w.observe_many_calls = 0;
+        w.observe_single_ids.clear();
+    }
+    let (_, defs) = tick(&fake, &mut a);
+    let user: Vec<UnitId> = defs
+        .keys()
+        .filter(|u| matches!(u.scope, Scope::User { .. }) && u.name != "graphical-session")
+        .cloned()
+        .collect();
+    assert!(!user.is_empty(), "the manifest has user units for the session: {:?}", defs.keys().collect::<Vec<_>>());
+    let (many, single, ids) = {
+        let w = fake.w();
+        (w.observe_many_calls, w.observe_single_calls, w.observe_single_ids.clone())
+    };
+    assert_eq!(many, 1, "the system units are one command");
+    assert!(single >= 1, "the user units are asked alone: {ids:?}");
+    assert!(ids.iter().all(|u| matches!(u.scope, Scope::User { .. })), "a system unit was asked alone: {ids:?}");
+    // The user units that are not session targets are each asked once (the
+    // target is asked for its readiness as well, as before).
+    for u in user.iter().filter(|u| u.kind == UnitKind::Service) {
+        assert_eq!(ids.iter().filter(|x| *x == u).count(), 1, "{u} asked once: {ids:?}");
+    }
+}
+
+/// The fallback's budget is spent when it is reached, not after: with each
+/// command taking 2.5 s, exactly two units are asked alone (5 s used), not a
+/// third.
+#[test]
+fn the_fallback_stops_when_its_budget_is_spent() {
+    let (fake, mut a) = rig();
+    tick(&fake, &mut a);
+    tick(&fake, &mut a);
+    fake.w().batch_poison.insert(UnitId::service("gym-web"));
+    {
+        let mut w = fake.w();
+        w.observe_single_calls = 0;
+        w.command_cost = Millis(2_500);
+    }
+    tick(&fake, &mut a);
+    assert_eq!(fake.w().observe_single_calls, 2, "5 s of 2.5 s commands is the whole budget");
+}

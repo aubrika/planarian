@@ -245,6 +245,8 @@ pub struct World {
     pub observe_many_calls: u64,
     /// How many single-unit `observe` commands were run (`observe_many` is one command, counted above).
     pub observe_single_calls: u64,
+    /// Which units those single-unit `observe` commands were for, in order.
+    pub observe_single_ids: Vec<UnitId>,
     /// Units that make a batched `observe_many` command fail as a whole (a name `systemctl show` cannot handle, a hang): every answer is `Failed`; asked alone, that unit fails and the others answer.
     pub batch_poison: BTreeSet<UnitId>,
     /// How many times the sessions were listed (`loginctl list-sessions`, a process each on the real backend).
@@ -917,6 +919,7 @@ impl UnitBackend for Fake {
     fn observe(&self, id: &UnitId) -> Result<Observed, Outcome> {
         let mut w = self.w();
         w.observe_single_calls += 1;
+        w.observe_single_ids.push(id.clone());
         w.now = Timestamp(w.now.0 + w.command_cost.0);
         *w.observe_counts.entry(id.clone()).or_default() += 1;
         if w.batch_poison.contains(id) {
@@ -1633,8 +1636,10 @@ impl SessionBackend for Fake {
         w.foreground.iter().cloned().collect()
     }
 
-    fn foreground_in(&self, _sessions: &[SessionInfo]) -> Vec<String> {
-        self.w().foreground.iter().cloned().collect()
+    fn foreground_in(&self, sessions: &[SessionInfo]) -> Vec<String> {
+        // Foreground work in the sessions it is given, as the real one reads
+        // only them.
+        self.w().foreground.iter().filter(|id| sessions.iter().any(|s| &s.id == *id)).cloned().collect()
     }
 
     fn power(&self) -> Option<PowerSource> {
