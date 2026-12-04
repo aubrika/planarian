@@ -3079,6 +3079,58 @@ fn a_tool_that_started_after_the_tick_read_it_is_not_held_or_alarmed() {
     assert_eq!(alarms(&r), 1, "{:?}", r.core.notices);
 }
 
+/// The residue rule's own hold: a network tool up at the last tick and read
+/// stopped now would be held first (HoldFirst) and alarmed; up again at the
+/// second look, no hold and no alarm. This is the path that produced the hold
+/// when the network_holds check was already in place.
+#[test]
+fn a_network_tool_up_again_after_the_tick_read_it_is_not_held_by_the_residue_rule() {
+    let web = UnitId::service("gym-web");
+    let mut r = rig_with_network_tool(true, true);
+    r.ticks(3);
+    r.fake.w().stop_out_of_band(&web);
+    r.fake.w().set_after_observe.insert(web.clone(), Observed::Active);
+    r.ticks(1);
+    assert_eq!(r.calls("hold(service:gym-web)"), 0, "residue held a unit that was up: {:?}", r.core.notices);
+    assert_eq!(r.core.notices.iter().filter(|n| **n == crate::hold::alarm(&web)).count(), 0, "{:?}", r.core.notices);
+    assert!(r.core.ledger().overrides.is_empty() && r.core.ledger().holds().is_empty());
+}
+
+/// The second look only lets off a unit read stopped or absent. A unit read
+/// Failed was killed or crashed: its hold and its alarm stand even if systemd
+/// has restarted it by the time the hold step asks again (D25: the alarm is
+/// the person's news that the unit ended, not whether it is up now).
+#[test]
+fn a_unit_read_failed_is_held_and_alarmed_even_if_it_is_up_again() {
+    let web = UnitId::service("gym-web");
+    let alarms = |r: &Rig| r.core.notices.iter().filter(|n| **n == crate::hold::alarm(&web)).count();
+    let mut r = rig_with_probeless_tool();
+    // Failed at the read, no OnFailure= hold on the host, up at the second look.
+    r.fake.w().hold_on_failure.remove(&web);
+    r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Failed(Reason::ExitCode(9));
+    r.fake.w().set_after_observe.insert(web.clone(), Observed::Active);
+    r.ticks(1);
+    assert!(r.core.ledger().holds().contains(&web), "a Failed unit's hold is journaled: {:?}", r.core.notices);
+    assert_eq!(alarms(&r), 1, "{:?}", r.core.notices);
+}
+
+/// A unit read Absent (its unit file not loaded: still a stop of a network
+/// tool) that is up at the second look is let off as a stopped one is: no
+/// hold, no alarm.
+#[test]
+fn a_unit_read_absent_that_is_up_at_the_second_look_is_not_held_or_alarmed() {
+    let web = UnitId::service("gym-web");
+    let alarms = |r: &Rig| r.core.notices.iter().filter(|n| **n == crate::hold::alarm(&web)).count();
+    let mut r = rig_with_probeless_tool();
+    // Down, not seen up at the last tick by the residue rule: set after the ticks.
+    r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Absent;
+    r.fake.w().set_after_observe.insert(web.clone(), Observed::Active);
+    r.ticks(1);
+    assert_eq!(r.calls("hold(service:gym-web)"), 0, "{:?}", r.core.notices);
+    assert_eq!(alarms(&r), 0, "{:?}", r.core.notices);
+    assert!(r.core.ledger().holds().is_empty());
+}
+
 /// The hold budget is spent before the second look (other units' hold calls
 /// took it): the daemon applies no hold of its own and journals nothing, with
 /// no alarm for a unit that may be up (a skipped call is not news); the next
