@@ -3017,6 +3017,68 @@ fn the_read_before_a_lift_is_charged_to_the_hold_budget() {
     }
 }
 
+/// vm-netsec on #109 (job 144755773931): the tick read a tool as stopped, then
+/// it was released and started before the hold step (the override gone, the
+/// unit up): "stopped outside Planarian", a daemon hold and an ALARM for a
+/// running unit. The hold step asks again before it applies a hold of its own
+/// for a stopped unit: one that is up now is let off, with no hold and no
+/// alarm; one that is still down, or whose answer cannot be read, is held
+/// (fail closed).
+#[test]
+fn a_tool_that_started_after_the_tick_read_it_is_not_held_or_alarmed() {
+    let web = UnitId::service("gym-web");
+    let alarms = |r: &Rig| r.core.notices.iter().filter(|n| **n == crate::hold::alarm(&web)).count();
+    // A network tool that is down before the daemon has looked at all (as
+    // after a release: its earlier state was an override, not a running unit),
+    // no probes, the first tick not yet run.
+    let down = || {
+        let store = MemStore::new(8 << 20);
+        let fake = gym_world(store.clone());
+        {
+            let mut w = fake.w();
+            for g in w.gens.values_mut() {
+                if let Some(d) = g.eval.units.get_mut(&web) {
+                    d.holds = true;
+                    d.probes.retain(|p| p.role != ProbeRole::Readiness);
+                }
+            }
+            if let Some(d) = w.base_units.get_mut(&web) {
+                d.holds = true;
+                d.probes.retain(|p| p.role != ProbeRole::Readiness);
+            }
+            w.steers_traffic(&web);
+            w.hold_on_failure.insert(web.clone());
+            w.alive.insert(100);
+            w.units.get_mut(&web).unwrap().observed = Observed::Bound;
+        }
+        let mut j = Journal::open(store).unwrap();
+        j.append(fake.w().now, Record::KnownGood(GenerationId(1))).unwrap();
+        let core = Core::start(j, fake.clone(), OwnerId::Daemon { pid: 100, boot_id: Hash::ZERO }, config());
+        Rig { fake, core }
+    };
+    // Up by the time the hold step asks again: no hold, no alarm.
+    let mut r = down();
+    r.fake.w().set_after_observe.insert(web.clone(), Observed::Active);
+    r.ticks(1);
+    assert_eq!(r.calls("hold(service:gym-web)"), 0, "held a unit that was up: {:?}", r.core.notices);
+    assert_eq!(alarms(&r), 0, "{:?}", r.core.notices);
+    assert!(!r.fake.w().held.contains(&web) && r.core.ledger().holds().is_empty());
+    r.ticks(5);
+    assert_eq!(r.calls("hold(service:gym-web)"), 0);
+    assert_eq!(alarms(&r), 0, "{:?}", r.core.notices);
+    // Still down at the second look: held, alarmed once.
+    let mut r = down();
+    r.ticks(1);
+    assert!(r.fake.w().held.contains(&web), "{:?}", r.core.notices);
+    assert_eq!(alarms(&r), 1, "{:?}", r.core.notices);
+    // The second look cannot be read: held (fail closed).
+    let mut r = down();
+    r.fake.w().unreadable_after_observe.insert(web.clone());
+    r.ticks(1);
+    assert!(r.fake.w().held.contains(&web), "an unreadable second look must hold: {:?}", r.core.notices);
+    assert_eq!(alarms(&r), 1, "{:?}", r.core.notices);
+}
+
 /// The alarm for a hold the daemon finds already standing and the lift of
 /// that hold are never the same observation, even for a tool that is
 /// Running again by then (systemd restarted it before the daemon looked).

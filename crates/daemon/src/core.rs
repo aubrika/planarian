@@ -1337,6 +1337,21 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             if !s.protecting.contains(&u) && !in_journal && on_host == Some(false) {
                 continue;
             }
+            // A hold the daemon is about to apply for a unit read as stopped
+            // (not Failed: OnFailure= holds a failure itself): the tick read
+            // it before its probes, and a release or a start since then (the
+            // override gone, the unit up) would read as "stopped outside
+            // Planarian": a hold and an alarm for a unit that is running
+            // (vm-netsec on #109, D29). Ask again; only a unit that is up now
+            // is let off, and an unreadable answer holds (fail closed).
+            if !in_journal
+                && on_host != Some(true)
+                && hold::failed(s, defs, &u)
+                && matches!(s.status(&u, defs), UnitStatus::Stopped | UnitStatus::Absent)
+                && self.running_now(&u)
+            {
+                continue;
+            }
             if hold::failed(s, defs, &u) {
                 if !in_journal {
                     // systemd's OnFailure= already holds a crash or a kill;
