@@ -3142,6 +3142,65 @@ fn the_residue_rules_second_looks_spend_their_own_budget_not_the_hold_budget() {
     assert!((1..=2).contains(&looks), "looks within their own 5 s of 3 s reads: {looks}");
 }
 
+/// The deferral for want of hold budget is bounded to one tick: a stopped,
+/// not-Failed network tool with the budget spent two ticks in a row has no
+/// journal and no alarm on tick 1, exactly one alarm and HoldApplied on tick
+/// 2 (the old path, without the second look), and its host hold on the first
+/// tick with budget. A unit that comes up between ticks 1 and 2 is not
+/// alarmed, and the count starts again after it.
+#[test]
+fn the_budget_deferral_of_a_hold_lasts_one_tick() {
+    let web = UnitId::service("gym-web");
+    let alarms = |r: &Rig| r.core.notices.iter().filter(|n| **n == crate::hold::alarm(&web)).count();
+    let tick = |r: &mut Rig, budget: Millis| {
+        let (s, defs) = r.core.observe();
+        r.core.hold_left = budget;
+        r.core.network_holds(&s, &defs);
+    };
+    let down = || {
+        let r = rig_with_probeless_tool();
+        r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Bound;
+        r
+    };
+    // Tick 1, 2: no budget; tick 3: budget.
+    let mut r = down();
+    tick(&mut r, Millis(0));
+    assert_eq!(alarms(&r), 0, "tick 1: {:?}", r.core.notices);
+    assert!(r.core.ledger().holds().is_empty(), "tick 1 journaled");
+    tick(&mut r, Millis(0));
+    assert_eq!(alarms(&r), 1, "tick 2: {:?}", r.core.notices);
+    assert!(r.core.ledger().holds().contains(&web), "tick 2 journals the hold");
+    assert_eq!(r.calls("hold(service:gym-web)"), 0, "no host hold without budget");
+    tick(&mut r, HOLD_WAIT);
+    assert_eq!(r.calls("hold(service:gym-web)"), 1, "tick 3 makes the host hold: {:?}", r.core.notices);
+    assert!(r.fake.w().held.contains(&web));
+    assert_eq!(alarms(&r), 1, "one alarm in all: {:?}", r.core.notices);
+    // Up between tick 1 and tick 2: no alarm.
+    let mut r = down();
+    tick(&mut r, Millis(0));
+    r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Active;
+    tick(&mut r, Millis(0));
+    assert_eq!(alarms(&r), 0, "{:?}", r.core.notices);
+    // And the count started again: stopped once more, one deferral, no alarm.
+    r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Bound;
+    tick(&mut r, Millis(0));
+    assert_eq!(alarms(&r), 0, "the count was not reset by the unit coming up: {:?}", r.core.notices);
+    assert!(r.core.ledger().holds().is_empty());
+    // A let-off by the second look (stale read, up now, with budget) resets
+    // the count too: tick 1 defers; tick 2 reads it stopped but it is up at
+    // the second look; tick 3, stopped again with no budget, defers once more.
+    let mut r = down();
+    tick(&mut r, Millis(0));
+    let (s, defs) = r.core.observe();
+    r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Active;
+    r.core.hold_left = HOLD_WAIT;
+    r.core.network_holds(&s, &defs);
+    assert_eq!(alarms(&r), 0, "{:?}", r.core.notices);
+    r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Bound;
+    tick(&mut r, Millis(0));
+    assert_eq!(alarms(&r), 0, "a let-off did not reset the count: {:?}", r.core.notices);
+}
+
 /// A running unit whose second look took the last of the hold budget is still
 /// let off: the look is `up_now`, not `running_now` (which also needs budget
 /// left, as a lift does). With every command taking the whole 5 s, the look

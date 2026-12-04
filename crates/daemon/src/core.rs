@@ -305,6 +305,9 @@ pub struct Core<B: Backends + Clone, S: Store> {
     /// when they stop, never restarted, never an incident. Set each observe.
     unmanaged: BTreeSet<UnitId>,
     unmanaged_unreadable_noted: bool,
+    /// Units whose hold the daemon deferred last tick for want of hold budget
+    /// (`network_holds`): a second deferral in a row takes the old path.
+    hold_deferred: BTreeSet<UnitId>,
     /// Per unmanaged tool, whether netwatch said it protected traffic the last
     /// time it was observed running (its latch): a footprint exists only while
     /// an instance runs, so when it is down this says what it was doing. Its
@@ -518,6 +521,7 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             network_tools,
             unmanaged: BTreeSet::new(),
             unmanaged_unreadable_noted: false,
+            hold_deferred: BTreeSet::new(),
             unmanaged_latch: BTreeMap::new(),
             unmanaged_cursor: 0,
             unmanaged_listed: None,
@@ -1193,6 +1197,8 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             })
             .map(|d| d.id.clone())
             .collect();
+        // Deferrals count ticks in a row, and only for units this tick looks at.
+        self.hold_deferred.retain(|u| units.contains(u));
         if units.is_empty() {
             return false;
         }
@@ -1247,6 +1253,10 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             if on_host == Some(false) && !hold::failed(s, defs, &u) {
                 // Neither failed nor held: the next episode's timeout alarms again.
                 self.hold_unconfirmed.remove(&u);
+            }
+            // A deferral counts only while the unit stays down and unheld.
+            if in_journal || on_host == Some(true) || !hold::failed(s, defs, &u) {
+                self.hold_deferred.remove(&u);
             }
             if lifted.contains(&u) {
                 continue;
@@ -1356,11 +1366,7 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
                 && on_host != Some(true)
                 && hold::failed(s, defs, &u)
                 && matches!(s.status(&u, defs), UnitStatus::Stopped | UnitStatus::Absent)
-                // No budget left for the second look (or for a hold): defer,
-                // with no journal and no alarm for a unit that may be up; the
-                // next tick decides on a fresh read (a skipped call is not
-                // news).
-                && (self.hold_wait().is_none() || self.up_now(&u))
+                && self.defer_or_let_off(&u)
             {
                 continue;
             }
@@ -1462,6 +1468,25 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
     /// used the rest of it.
     fn running_now(&mut self, u: &UnitId) -> bool {
         self.up_now(u) && self.hold_wait().is_some()
+    }
+
+    /// A hold of the daemon's own for a unit read stopped, about to be
+    /// journaled and alarmed: whether to put that off (true) or go on. With no
+    /// hold budget left for the second look (or the hold) it is put off for one
+    /// tick, with no journal and no alarm for a unit that may be up; a second
+    /// deferral in a row takes the old path (the journal and the alarm, with no
+    /// second look), so the alarm is at most a tick late while the budget is
+    /// starved, and the hold is made on the first tick with budget. With
+    /// budget, the second look lets off a unit that is up now.
+    fn defer_or_let_off(&mut self, u: &UnitId) -> bool {
+        if self.hold_wait().is_none() {
+            return self.hold_deferred.insert(u.clone());
+        }
+        if self.up_now(u) {
+            self.hold_deferred.remove(u);
+            return true;
+        }
+        false
     }
 
     /// Whether systemd says the unit is Running at this moment (one call,
