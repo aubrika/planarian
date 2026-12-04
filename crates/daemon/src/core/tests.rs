@@ -3201,6 +3201,44 @@ fn the_budget_deferral_of_a_hold_lasts_one_tick() {
     assert_eq!(alarms(&r), 0, "a let-off did not reset the count: {:?}", r.core.notices);
 }
 
+/// The residue rule's look budget is the tick's, not the run's: a tick that
+/// spends all of it (a mass stop, long reads) leaves the next tick its own 5 s,
+/// so a unit stopped and up again in that tick is let alone, not held or
+/// inferred. And a look with a little budget left is still made: only a spent
+/// budget refuses one.
+#[test]
+fn the_residue_look_budget_is_renewed_every_tick_and_a_little_budget_still_looks() {
+    let web = UnitId::service("gym-web");
+    let mut r = Rig::new();
+    r.ticks(3);
+    // Tick 1: four units stop, and every read takes 3 s: the budget is spent.
+    for n in ["gym-syncd", "gym-flap", "gym-restartful", "gym-db"] {
+        r.fake.w().stop_out_of_band(&UnitId::service(n));
+    }
+    r.fake.w().command_cost = Millis::secs(3);
+    r.ticks(1);
+    r.fake.w().command_cost = Millis(0);
+    // Tick 2: one stop that is up at the second look: let alone.
+    r.fake.w().stop_out_of_band(&web);
+    r.fake.w().set_after_observe.insert(web.clone(), Observed::Active);
+    r.ticks(1);
+    assert!(
+        !r.core.ledger().overrides.iter().any(|o| o.unit == web),
+        "the look budget was not renewed: {:?}",
+        r.core.notices
+    );
+    assert_eq!(r.calls("restart(service:gym-web)"), 0, "{:?}", r.core.notices);
+    // A look with 1 s of budget left is made (the budget is refused only when spent).
+    let mut r = Rig::new();
+    r.ticks(3);
+    r.fake.w().stop_out_of_band(&web);
+    let (s, defs) = r.core.observe();
+    r.fake.w().observe_single_calls = 0;
+    r.core.residue_left = Millis(1);
+    r.core.residue(&s, &defs);
+    assert_eq!(r.fake.w().observe_single_calls, 1, "a look with budget left was refused");
+}
+
 /// A running unit whose second look took the last of the hold budget is still
 /// let off: the look is `up_now`, not `running_now` (which also needs budget
 /// left, as a lift does). With every command taking the whole 5 s, the look
