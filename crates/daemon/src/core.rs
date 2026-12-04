@@ -1753,6 +1753,30 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
 
     /// The response to a submission; one parked for approval says, in one
     /// line, what it would change (§16 *Approvals show the change*).
+    /// What a committed release of `unit` does besides lifting the override
+    /// (§13, R08): the units stopped together with it are released, and the
+    /// incident on it is reopened (a human acted: budget and backoff reset).
+    /// Called only once the release has committed, from the direct release and
+    /// from an approval that committed one parked for an administrator: a
+    /// refused, expired or cancelled release never reaches it.
+    fn after_release(&mut self, unit: &UnitId, peer: &Peer) {
+        let with = format!("stopped together with {unit}");
+        let linked: Vec<UnitId> = self
+            .ledger()
+            .overrides
+            .iter()
+            .filter(|o| o.attribution == Attribution::Inferred && o.reason == with)
+            .map(|o| o.unit.clone())
+            .collect();
+        for u in linked {
+            let _ = self.user_submit(Transition::LiftOverride(u), peer.clone(), Source::User, with.clone());
+        }
+        let now = self.b.clock().now();
+        if let Some(i) = self.incidents.human_acted(unit, now) {
+            self.journal(Record::Incident(i));
+        }
+    }
+
     fn respond(&self, r: &Submitted) -> Response {
         let mut resp = render::response(r);
         if let Response::NeedsApproval { txn, why, .. } = &mut resp
@@ -3302,22 +3326,7 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
                 if !released {
                     return r;
                 }
-                // Releasing an inferred stop also releases what went down with it.
-                let with = format!("stopped together with {unit}");
-                let linked: Vec<UnitId> = self
-                    .ledger()
-                    .overrides
-                    .iter()
-                    .filter(|o| o.attribution == Attribution::Inferred && o.reason == with)
-                    .map(|o| o.unit.clone())
-                    .collect();
-                for u in linked {
-                    let _ = self.user_submit(Transition::LiftOverride(u), peer.clone(), Source::User, with.clone());
-                }
-                let now = self.b.clock().now();
-                if let Some(i) = self.incidents.human_acted(&unit, now) {
-                    self.journal(Record::Incident(i));
-                }
+                self.after_release(&unit, &peer);
                 r
             }
             Request::Stop { unit } => {
@@ -3462,6 +3471,10 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
                 let (s, defs) = self.observe();
                 let approver = self.authz(&peer);
                 let parked = self.ex.parked.values().find(|p| p.bound_to == hash).cloned();
+                let released = parked.as_ref().and_then(|pk| match &pk.proposal.transition {
+                    Transition::LiftOverride(u) => Some(u.clone()),
+                    _ => None,
+                });
                 let (pre, policy) = (s.digest(), self.ex.policy_version());
                 let built = self.waiting_built();
                 let r = self.ex.approve(&hash, &approver, &s, &defs);
@@ -3529,7 +3542,13 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
                     };
                     self.awaiting_post.push(rec);
                 }
-                self.respond(&r)
+                let resp = self.respond(&r);
+                if let Some(unit) = released
+                    && matches!(&resp, Response::Done { state: TxnState::Committed, .. })
+                {
+                    self.after_release(&unit, &peer);
+                }
+                resp
             }
             Request::Cancel { txn } => {
                 let Some(p) = self.ex.parked.get(&txn) else {
