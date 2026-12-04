@@ -12,7 +12,8 @@ name: Bench idle (CPU, memory, wakeups)
 #  - nix/*.nix: the module, package and units the node runs (nix/tests/ other
 #    than the bench files cannot change it).
 #  - share/**: canonical.json is installed and read by the daemon;
-#    nix/template/planarian/overrides.nix is the template users import (console.nix reads it).
+#    nix/template/planarian/overrides.nix is built into the package (package.nix
+#    source list) and read by an include_str in crates/changes.
 #  - flake.nix, flake.lock: nixpkgs and systemd versions.
 #  - nix/tests/bench*, this workflow: the measurement itself.
 on:
