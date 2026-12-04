@@ -30,9 +30,13 @@ pub const HARDWARE_CADENCE_BATTERY: Millis = Millis::secs(300);
 /// Warn if a tick takes longer than this (§10).
 pub const TICK_BUDGET: Millis = Millis(500);
 /// When the batched `systemctl show` itself fails (a non-zero exit, a timeout),
-/// the system units are asked one at a time, for at most this long: the units
-/// not reached in time stay `Unknown`, so a hung systemd costs a tick this and
-/// not a timeout per unit.
+/// the system units are asked one at a time, and no new call is made once this
+/// much of the fallback is spent: the units not reached stay `Unknown`. The
+/// budget bounds the number of calls, not the last one: with systemd hung a
+/// tick costs about 20 s (the batch's 10 s timeout, plus one single call of up
+/// to 10 s started inside the budget), not a timeout per unit; a persistent bad
+/// name costs N + 1 processes a tick (the batch and each unit alone) for as long
+/// as it lasts.
 pub const BATCH_FALLBACK_BUDGET: Millis = Millis::secs(5);
 
 pub use planarian_schema::Manifest;
