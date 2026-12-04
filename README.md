@@ -197,4 +197,5 @@ nix build .#checks.x86_64-linux.vm-runtime   # NixOS VM test on real systemd (KV
 nix build .#checks.x86_64-linux.verus        # the Verus proofs (docs/verification.md)
 ```
 
-License: [MPL-2.0](LICENSE).
+License: [MPL-2.0](LICENSE). The name and logo identify the project
+([trademark note](assets/identity/TRADEMARK.md)).
