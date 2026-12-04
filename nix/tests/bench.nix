@@ -1,67 +1,69 @@
 # The invisibility budget (SPEC §21; catalog quiet-reference-workload; owner
-# decision Q7). Two parts, one report (report.json in the output):
+# decision Q7), as two jobs that share a harness. Each is its own derivation,
+# so a job builds (and downloads) only what it uses:
 #
-#   idle   every Planarian service's cgroup after settling (planariad,
-#          planarian-recovery, the transient planarian-op-* units; R13): CPU
-#          from systemd's cgroup accounting (CPUUsageNSec, % of one core),
-#          resident memory of every process in them, and wakeups per second
-#          (context switches of every thread in them), in three windows of 100
-#          s after the settle; the CPU figure (and the budget) is the mean of
-#          the three, which is the total over 300 s as before, with the three
-#          windows and their median beside it; the windows' wakeups and
-#          resident are in the report too.
-#          Targets: CPU < 0.5%, resident < 50 MB; wakeups and the cgroups'
-#          own memory (MemoryCurrent, page cache included) reported. The
-#          stopped condition's median p99 (below) is reported next to the CPU,
-#          so a slow runner shows at a glance.
-#   game   Xonotic's timedemo under MangoHud, software-rendered (llvmpipe),
-#          up to eight rounds, each running the three conditions once, in a
-#          balanced order (two Latin squares, nix/tests/bench_lib.py; each
-#          condition once in each position over rounds 1-3 and over 4-6, and
-#          the order of every round printed): Planarian stopped, idle, and busy (a watched service crashed and repaired
-#          every 30 s). A round starts only if the time budget allows it (a
-#          slow runner gets fewer, never fewer than five). Each
-#          run's p99 frame time, from MangoHud's per-frame log only (a run
-#          without one has no p99; R13), is compared between conditions with a
-#          two-sided Mann-Whitney U test (alpha 0.01; with eight runs a side
-#          a complete separation gives p = 0.00016 and one swapped pair about
-#          0.0003, where five a side gave 0.0079 for a complete one).
+#   idle   (bench.idle; .github/workflows/bench-idle.yml) Planarian's idle
+#          cost and nothing else: no Xonotic, no game. Every Planarian
+#          service's cgroup after settling (planariad, planarian-recovery,
+#          the transient planarian-op-* units; R13): CPU from systemd's
+#          cgroup accounting (CPUUsageNSec, % of one core), resident memory
+#          of every process in them, and wakeups per second (context switches
+#          of every thread in them), in three windows of 100 s after a 120 s
+#          settle; the CPU figure (and the budget) is the mean of the three,
+#          which is the total over 300 s, with the windows and their median
+#          beside it. The restart checks (same planariad invocation, no unit's
+#          CPU going down) run inside the windows. A fixed-work timing
+#          (runner_calibration_s) is reported next to it, so a slow runner
+#          shows at a glance. Targets: CPU < 0.5%, resident < 50 MB; the job
+#          fails on either. Runs on pull requests that touch what can change
+#          the daemon's idle cost (bench-idle.yml's path filter), and on
+#          demand.
+#   game   (bench.game; .github/workflows/bench.yml) Xonotic's timedemo under
+#          MangoHud, software-rendered (llvmpipe), up to eight rounds, each
+#          running the three conditions once, in a balanced order (two Latin
+#          squares, nix/tests/bench_lib.py; each condition once in each
+#          position over rounds 1-3 and over 4-6, and the order of every round
+#          printed): Planarian stopped, idle, and busy (a watched service
+#          crashed and repaired every 30 s). A round starts only if the time
+#          budget allows it (a slow runner gets fewer, never fewer than five).
+#          Each run's p99 frame time, from MangoHud's per-frame log only (a
+#          run without one has no p99; R13), is compared between conditions
+#          with a two-sided Mann-Whitney U test (alpha 0.01; with eight runs a
+#          side a complete separation gives p = 0.00016 and one swapped pair
+#          about 0.0003, where five a side gave 0.0079 for a complete one).
+#          It does not measure idle CPU (the idle job does, on every relevant
+#          change; a game run's hours of Xonotic add nothing to that figure).
 #
-# Without a GPU this measures Planarian's CPU interference with a CPU-bound
-# renderer, which is the harder case for it; a real reference machine runs
-# the same script at phase gates. Run with:
-#   nix build -L .#legacyPackages.x86_64-linux.bench.invisibility
+# Without a GPU the game measures Planarian's CPU interference with a
+# CPU-bound renderer, which is the harder case for it; a real reference
+# machine runs the same script at phase gates. Run with:
+#   nix build -L .#legacyPackages.x86_64-linux.bench.idle
+#   nix build -L .#legacyPackages.x86_64-linux.bench.game
 { pkgs, self }:
 
-pkgs.testers.runNixOSTest {
-  name = "planarian-invisibility";
-  # The report is a free-form dict; the driver's type checker cannot follow it.
-  skipTypeCheck = true;
-  # Idle (7 min), a probe, and up to 24 game runs (about 11 min each on a
-  # normal runner, with the stop/start between them): about 4.7 h; the round
-  # budget below keeps a slow runner inside the limit, and bench.yml's job
-  # timeout is longer than this.
-  globalTimeout = 20400;
-
-  nodes.machine = { pkgs, ... }: {
+let
+  # Both jobs: the same node, so the idle figure is measured on the machine
+  # the game runs on (the game adds its packages and graphics).
+  node = extra: { pkgs, ... }: {
     imports = [ self.nixosModules.default ];
     services.planarian.enable = true;
     services.planarian.healthReport.interval = 3600;
     virtualisation.cores = 4;
     virtualisation.memorySize = 4096;
     virtualisation.diskSize = 8192;
-    environment.systemPackages = [ pkgs.xonotic pkgs.mangohud pkgs.xvfb-run pkgs.unzip pkgs.mesa-demos ];
-    hardware.graphics.enable = true;
 
-    # A watched service the busy condition crashes (repaired each time).
+    # A watched service (the game's busy condition crashes it, repaired each
+    # time; in the idle job it is simply a unit Planarian watches).
     systemd.services.bench-svc = {
       wantedBy = [ "multi-user.target" ];
       serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
     };
     services.planarian.units.bench-svc = { };
-  };
+  } // extra;
 
-  testScript = ''
+  # The shared Python of both test scripts: the pure parts (checked offline by
+  # the flake check `bench-lib`), the guest helpers, and the cgroup sampler.
+  common = ''
     import base64, importlib.util, json, statistics, time
 
     # The pure parts (the game-run parse, the exact test, the round budget, the
@@ -135,8 +137,20 @@ pkgs.testers.runNixOSTest {
             out[u] = (num("CPUUsageNSec"), rss, sw, num("MemoryCurrent"), show.get("InvocationID", ""))
         return out
 
+  '';
+
+  # The idle measurement (both jobs' budget, the idle job's whole point).
+  idleMeasure = ''
     with subtest("idle"):
         machine.sleep(120)
+        # A runner-speed figure, outside the windows (the idle job has no game
+        # to show a slow runner by its frame times): a fixed amount of work,
+        # best of three. Compare it across runs before comparing idle CPU.
+        calib = []
+        for _ in range(3):
+            t0 = time.monotonic()
+            guest("${pkgs.gawk}/bin/awk 'BEGIN { for (i = 0; i < 20000000; i++) s += i }'")
+            calib.append(time.monotonic() - t0)
         WINDOWS, WINDOW = 3, 100
         samples = [sample()]
         for _ in range(WINDOWS):
@@ -177,9 +191,51 @@ pkgs.testers.runNixOSTest {
                           "wakeups_per_second_windows": [round(w, 2) for w in wakes],
                           "window_s": WINDOW, "windows": WINDOWS, "units": sorted(samples[-1]),
                           "source": "cgroup accounting (CPUUsageNSec), every process in the units' cgroups; the CPU figure is the mean of the windows (total over 300 s), their median beside it",
+                          "runner_calibration_s": round(min(calib), 3),
                           "targets": {"cpu_percent_of_one_core": 0.5, "resident_mb": 50}}
         print(json.dumps(report["idle"]))
+  '';
 
+  report = ''
+    encoded = base64.b64encode(json.dumps(report).encode()).decode()
+    machine.succeed(f"echo {encoded} | base64 -d > /tmp/bench/report.json")
+    machine.copy_from_machine("/tmp/bench/report.json", "")
+  '';
+in
+{
+  idle = pkgs.testers.runNixOSTest {
+    name = "planarian-bench-idle";
+    # The report is a free-form dict; the driver's type checker cannot follow it.
+    skipTypeCheck = true;
+    # Boot, a 120 s settle and 300 s of windows: well under an hour, even on a
+    # slow runner; the workflow's job timeout is longer than this.
+    globalTimeout = 3600;
+    nodes.machine = node { };
+    testScript = common + idleMeasure + report + ''
+      idle = report["idle"]
+      print(f"SUMMARY idle CPU (mean of the windows) {idle['cpu_percent_of_one_core']}% of a core (windows {idle['cpu_percent_windows']}), "
+            f"wakeups {idle['wakeups_per_second']}/s (windows {idle['wakeups_per_second_windows']}), "
+            f"resident {idle['resident_mb']} MB (windows {idle['resident_mb_windows']}), "
+            f"median {idle['cpu_percent_median']}%, runner calibration {idle['runner_calibration_s']} s")
+      # The budget (a ratchet: failing it fails this test).
+      assert idle["cpu_percent_of_one_core"] < 0.5, f"idle CPU {idle['cpu_percent_of_one_core']}% of a core"
+      assert idle["resident_mb"] < 50, f"resident {idle['resident_mb']} MB"
+    '';
+  };
+
+  game = pkgs.testers.runNixOSTest {
+    name = "planarian-invisibility";
+    skipTypeCheck = true;
+    # A probe and up to 24 game runs (about 11 min each on a normal runner,
+    # with the stop/start between them): about 4.5 h; the round budget below
+    # keeps a slow runner inside the limit, and bench.yml's job timeout is
+    # longer than this.
+    globalTimeout = 20400;
+    nodes.machine = node {
+      environment.systemPackages = [ pkgs.xonotic pkgs.mangohud pkgs.xvfb-run pkgs.unzip pkgs.mesa-demos ];
+      hardware.graphics.enable = true;
+    };
+    testScript = common + ''
     # The demo: the benchmark demo Xonotic ships, else the first one found.
     # nixpkgs' xonotic installs xonotic-sdl (and xonotic-glx in some builds);
     # its data is a separate store path in the closure.
@@ -293,29 +349,17 @@ pkgs.testers.runNixOSTest {
                 # leaves the sides unequal and the comparison is not made).
                 if len(p99[c]) == report["game"]["rounds_done"] and len(p99["stopped"]) == report["game"]["rounds_done"]:
                     report["game"][f"p_{c}_vs_stopped"] = lib.mann_whitney_p(p99[c], p99["stopped"])
-            # Next to the idle CPU, so a slow runner shows at a glance.
-            report["idle"]["stopped_p99_ms_median"] = report["game"]["p99_ms_median"]["stopped"]
             print(json.dumps(report["game"], indent=1))
     elif "error" not in report["game"]:
         report["game"]["error"] = "no demo in the Xonotic data"
 
-    encoded = base64.b64encode(json.dumps(report).encode()).decode()
-    machine.succeed(f"echo {encoded} | base64 -d > /tmp/bench/report.json")
-    machine.copy_from_machine("/tmp/bench/report.json", "")
-
-    # The figures together: the stopped baseline's p99 beside the idle CPU shows a slow runner.
-    idle = report["idle"]
-    print(f"SUMMARY idle CPU (mean of the windows) {idle['cpu_percent_of_one_core']}% of a core (windows {idle['cpu_percent_windows']}), "
-          f"wakeups {idle['wakeups_per_second']}/s (windows {idle['wakeups_per_second_windows']}), "
-          f"resident {idle['resident_mb']} MB (windows {idle['resident_mb_windows']}), "
-          f"median {idle['cpu_percent_median']}%, stopped p99 median {idle.get('stopped_p99_ms_median')} ms")
-    # The budget (a ratchet: failing it fails this test).
-    assert idle["cpu_percent_of_one_core"] < 0.5, f"idle CPU {idle['cpu_percent_of_one_core']}% of a core"
-    assert idle["resident_mb"] < 50, f"resident {idle['resident_mb']} MB"
-    assert demo and "error" not in report["game"], report["game"].get("error")
-    for c in ("idle", "busy"):
-        p = report["game"].get(f"p_{c}_vs_stopped")
-        assert p is not None, f"{c}: not enough frame-time samples"
-        assert p >= 0.01, f"{c} vs stopped: p99 frame time differs (p = {p})"
-  '';
+    '' + report + ''
+      # Frame times only: the idle job measures idle CPU (not repeated here).
+      assert demo and "error" not in report["game"], report["game"].get("error")
+      for c in ("idle", "busy"):
+          p = report["game"].get(f"p_{c}_vs_stopped")
+          assert p is not None, f"{c}: not enough frame-time samples"
+          assert p >= 0.01, f"{c} vs stopped: p99 frame time differs (p = {p})"
+    '';
+  };
 }
