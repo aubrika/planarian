@@ -5,16 +5,24 @@
 #          planarian-recovery, the transient planarian-op-* units; R13): CPU
 #          from systemd's cgroup accounting (CPUUsageNSec, % of one core),
 #          resident memory of every process in them, and wakeups per second
-#          (context switches of every thread in them), over five minutes.
+#          (context switches of every thread in them), in three windows of 100
+#          s after the settle; the CPU figure is the median of the three, and
+#          all three windows' CPU, wakeups and resident are in the report.
 #          Targets: CPU < 0.5%, resident < 50 MB; wakeups and the cgroups'
-#          own memory (MemoryCurrent, page cache included) reported.
+#          own memory (MemoryCurrent, page cache included) reported. The
+#          stopped condition's median p99 (below) is reported next to the CPU,
+#          so a slow runner shows at a glance.
 #   game   Xonotic's timedemo under MangoHud, software-rendered (llvmpipe),
-#          five runs per condition, interleaved: Planarian stopped, idle, and
-#          busy (a watched service crashed and repaired every 30 s). Each
+#          up to eight rounds, each running the three conditions once, in an
+#          order shuffled within the round by a fixed seed (printed): Planarian
+#          stopped, idle, and busy (a watched service crashed and repaired
+#          every 30 s). A round starts only if the time budget allows it (a
+#          slow runner gets fewer, never fewer than five). Each
 #          run's p99 frame time, from MangoHud's per-frame log only (a run
 #          without one has no p99; R13), is compared between conditions with a
-#          two-sided Mann-Whitney U test (alpha 0.01; with five runs a side,
-#          only a complete separation is significant).
+#          two-sided Mann-Whitney U test (alpha 0.01; with eight runs a side
+#          a complete separation gives p = 0.00016 and one overlapping pair
+#          about 0.0008, where five a side gave 0.0079 for a complete one).
 #
 # Without a GPU this measures Planarian's CPU interference with a CPU-bound
 # renderer, which is the harder case for it; a real reference machine runs
@@ -26,8 +34,11 @@ pkgs.testers.runNixOSTest {
   name = "planarian-invisibility";
   # The report is a free-form dict; the driver's type checker cannot follow it.
   skipTypeCheck = true;
-  # Idle (7 min) plus fifteen game runs of up to 15 min each.
-  globalTimeout = 16200;
+  # Idle (7 min), a probe, and up to 24 game runs (about 11 min each on a
+  # normal runner, with the stop/start between them): about 4.7 h; the round
+  # budget below keeps a slow runner inside the limit, and bench.yml's job
+  # timeout is longer than this.
+  globalTimeout = 20400;
 
   nodes.machine = { pkgs, ... }: {
     imports = [ self.nixosModules.default ];
@@ -48,7 +59,7 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
-    import base64, itertools, json, re, statistics
+    import base64, itertools, json, random, re, statistics, time
 
     machine.wait_for_unit("planarian-ready.target")
     machine.wait_for_unit("bench-svc.service")
@@ -95,31 +106,44 @@ pkgs.testers.runNixOSTest {
 
     with subtest("idle"):
         machine.sleep(120)
-        window = 300
-        before = sample()
-        machine.sleep(window)
-        after = sample()
+        WINDOWS, WINDOW = 3, 100
+        samples = [sample()]
+        for _ in range(WINDOWS):
+            machine.sleep(WINDOW)
+            samples.append(sample())
         # The budget is read from cgroup counters that reset when a unit
-        # restarts, so a daemon that crashed and came back inside the window
+        # restarts, so a daemon that crashed and came back inside a window
         # would leave a live main process at both samples and a small or
         # negative delta that passes. It must be the same invocation of
-        # planariad at both samples (the main process was checked alive at
-        # each, in sample()), and no unit's CPU may have gone down.
-        d0 = before.get("planariad.service")
-        d1 = after.get("planariad.service")
-        assert d0 and d1 and d0[4] and d0[4] == d1[4], f"planariad restarted inside the idle window: {d0 and d0[4]} -> {d1 and d1[4]}"
-        for u in after:
-            if u in before:
-                assert after[u][0] >= before[u][0], f"{u}: CPU went down ({before[u][0]} -> {after[u][0]} ns): it restarted inside the window"
-        # A unit that came and went inside the window is counted by its
-        # later sample alone (an op unit is gone by the next one).
-        cpu = sum(after[u][0] - before.get(u, (0, 0, 0, 0, ""))[0] for u in after) / 1e9 / window * 100
-        rss_mb = sum(v[1] for v in after.values()) / 1024
-        wakeups = sum(after[u][2] - before.get(u, (0, 0, 0, 0, ""))[2] for u in after) / window
-        report["idle"] = {"cpu_percent_of_one_core": round(cpu, 3), "resident_mb": round(rss_mb, 1),
-                          "cgroup_memory_mb": round(sum(v[3] for v in after.values()) / 2**20, 1),
-                          "wakeups_per_second": round(wakeups, 2), "window_s": window, "units": sorted(after),
-                          "source": "cgroup accounting (CPUUsageNSec), every process in the units' cgroups",
+        # planariad throughout (the main process was checked alive at each
+        # sample, in sample()), and no unit's CPU may have gone down.
+        d0 = samples[0].get("planariad.service")
+        assert d0 and d0[4], f"planariad has no invocation: {d0}"
+        for k in range(1, WINDOWS + 1):
+            dk = samples[k].get("planariad.service")
+            assert dk and dk[4] == d0[4], f"planariad restarted inside the idle windows: {d0[4]} -> {dk and dk[4]}"
+            for u in samples[k]:
+                if u in samples[k - 1]:
+                    assert samples[k][u][0] >= samples[k - 1][u][0], (
+                        f"{u}: CPU went down ({samples[k - 1][u][0]} -> {samples[k][u][0]} ns): it restarted inside a window")
+        # A unit that came and went inside a window is counted by its later
+        # sample alone (an op unit is gone by the next one).
+        zero = (0, 0, 0, 0, "")
+        cpus = [sum(samples[k][u][0] - samples[k - 1].get(u, zero)[0] for u in samples[k]) / 1e9 / WINDOW * 100
+                for k in range(1, WINDOWS + 1)]
+        wakes = [sum(samples[k][u][2] - samples[k - 1].get(u, zero)[2] for u in samples[k]) / WINDOW
+                 for k in range(1, WINDOWS + 1)]
+        rss = [sum(v[1] for v in samples[k].values()) / 1024 for k in range(1, WINDOWS + 1)]
+        mem = [sum(v[3] for v in samples[k].values()) / 2**20 for k in range(1, WINDOWS + 1)]
+        report["idle"] = {"cpu_percent_of_one_core": round(statistics.median(cpus), 3),
+                          "cpu_percent_windows": [round(c, 3) for c in cpus],
+                          "resident_mb": round(statistics.median(rss), 1),
+                          "resident_mb_windows": [round(r, 1) for r in rss],
+                          "cgroup_memory_mb": round(statistics.median(mem), 1),
+                          "wakeups_per_second": round(statistics.median(wakes), 2),
+                          "wakeups_per_second_windows": [round(w, 2) for w in wakes],
+                          "window_s": WINDOW, "windows": WINDOWS, "units": sorted(samples[-1]),
+                          "source": "cgroup accounting (CPUUsageNSec), every process in the units' cgroups; the median of the windows",
                           "targets": {"cpu_percent_of_one_core": 0.5, "resident_mb": 50}}
         print(json.dumps(report["idle"]))
 
@@ -211,23 +235,50 @@ pkgs.testers.runNixOSTest {
     if demo:
         with subtest("game"):
             runs = {"stopped": [], "idle": [], "busy": []}
-            for i in range(5):
-                for cond in ("stopped", "idle", "busy"):
+            # The order of the conditions within a round is shuffled, from a
+            # fixed seed that is printed, so that a drift of the runner over
+            # a round (thermal, a noisy neighbour) does not always fall on the
+            # same condition, and a run can be reproduced.
+            SEED, ROUNDS, MIN_ROUNDS, BUDGET_S = 20261204, 8, 5, 19000
+            rng = random.Random(SEED)
+            print(f"game: seed {SEED}, up to {ROUNDS} rounds (at least {MIN_ROUNDS}), start budget {BUDGET_S} s")
+            report["game"].update({"seed": SEED, "rounds_planned": ROUNDS, "order": []})
+            began, last_round_s = time.monotonic(), 0.0
+            for i in range(ROUNDS):
+                # A round starts only if it fits in the time budget (a slow
+                # runner gets fewer rounds, never fewer than MIN_ROUNDS).
+                elapsed = time.monotonic() - began
+                if i >= MIN_ROUNDS and elapsed + 1.15 * last_round_s > BUDGET_S:
+                    report["game"]["note"] = f"stopped after {i} rounds: the time budget ({BUDGET_S} s; {elapsed:.0f} s used)"
+                    print(report["game"]["note"])
+                    break
+                round_began = time.monotonic()
+                order = ["stopped", "idle", "busy"]
+                rng.shuffle(order)
+                report["game"]["order"].append(order)
+                print(f"round {i}: {order}")
+                for cond in order:
                     stopped(cond == "stopped")
                     runs[cond].append(run(cond, i))
                     if cond == "stopped":
                         stopped(False)
+                last_round_s = time.monotonic() - round_began
                 # A first round without one frame-time sample will not get
                 # better: stop, and say so, instead of spending hours.
                 if i == 0 and all(runs[c][0]["p99_ms"] is None for c in runs):
                     report["game"]["error"] = "the first round recorded no frame times"
                     break
+            report["game"]["rounds_done"] = len(runs["stopped"])
             report["game"]["runs"] = runs
             p99 = {c: [r["p99_ms"] for r in rs if r["p99_ms"] is not None] for c, rs in runs.items()}
             report["game"]["p99_ms_median"] = {c: statistics.median(v) if v else None for c, v in p99.items()}
             for c in ("idle", "busy"):
-                if len(p99[c]) == 5 and len(p99["stopped"]) == 5:
+                # Every round's run of both conditions has a p99 (a missing one
+                # leaves the sides unequal and the comparison is not made).
+                if len(p99[c]) == report["game"]["rounds_done"] and len(p99["stopped"]) == report["game"]["rounds_done"]:
                     report["game"][f"p_{c}_vs_stopped"] = mann_whitney_p(p99[c], p99["stopped"])
+            # Next to the idle CPU, so a slow runner shows at a glance.
+            report["idle"]["stopped_p99_ms_median"] = report["game"]["p99_ms_median"]["stopped"]
             print(json.dumps(report["game"], indent=1))
     elif "error" not in report["game"]:
         report["game"]["error"] = "no demo in the Xonotic data"
@@ -236,8 +287,13 @@ pkgs.testers.runNixOSTest {
     machine.succeed(f"echo {encoded} | base64 -d > /tmp/bench/report.json")
     machine.copy_from_machine("/tmp/bench/report.json", "")
 
-    # The budget (a ratchet: failing it fails this test).
+    # The figures together: the stopped baseline's p99 beside the idle CPU shows a slow runner.
     idle = report["idle"]
+    print(f"SUMMARY idle CPU {idle['cpu_percent_of_one_core']}% of a core (windows {idle['cpu_percent_windows']}), "
+          f"wakeups {idle['wakeups_per_second']}/s (windows {idle['wakeups_per_second_windows']}), "
+          f"resident {idle['resident_mb']} MB (windows {idle['resident_mb_windows']}), "
+          f"stopped p99 median {idle.get('stopped_p99_ms_median')} ms")
+    # The budget (a ratchet: failing it fails this test).
     assert idle["cpu_percent_of_one_core"] < 0.5, f"idle CPU {idle['cpu_percent_of_one_core']}% of a core"
     assert idle["resident_mb"] < 50, f"resident {idle['resident_mb']} MB"
     assert demo and "error" not in report["game"], report["game"].get("error")
