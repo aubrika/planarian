@@ -1,0 +1,53 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git push origin lane-*)",
+      "Bash(git push -u origin lane-*)",
+      "Bash(git push origin prop/*)",
+      "Bash(git push -u origin prop/*)",
+
+      "Bash(gh api repos/aubrika/planarian/pulls*)",
+      "Bash(gh api -X POST repos/aubrika/planarian/pulls*)",
+      "Bash(gh api -X PATCH repos/aubrika/planarian/pulls*)",
+      "Bash(gh api repos/aubrika/planarian/issues/*/comments*)",
+      "Bash(gh api -X POST repos/aubrika/planarian/issues/*/comments*)",
+      "Bash(gh api repos/aubrika/planarian/commits/*/check-runs*)",
+
+      "Bash(cargo fmt *)",
+      "Bash(cargo check *)",
+      "Bash(cargo clippy *)",
+      "Bash(cargo build *)",
+      "Bash(cargo test *)",
+      "Bash(cargo kani *)",
+      "Bash(cargo mutants *)",
+      "Bash(cargo run -p planarian-gym *)",
+      "Bash(cargo run -q -p planarian-gym *)",
+      "Bash(crates/gym/demo.sh *)",
+      "Bash(bash nix/tests/boundaries.sh *)",
+      "Bash(bash nix/tests/boundaries-test.sh *)",
+      "Bash(nix build *)",
+      "Bash(nix flake check *)",
+      "Bash(nix eval *)"
+    ],
+    "deny": [
+      "Bash(git push *--force*)",
+      "Bash(git push -f *)",
+      "Bash(git push * -f *)",
+      "Bash(git push * -f)",
+      "Bash(git push * +*)"
+    ],
+    "ask": [
+      "Bash(git push * main)",
+      "Bash(git push *:main*)",
+      "Bash(git push *refs/heads/main*)",
+      "Bash(git push *--delete*)",
+      "Bash(git push * -d *)",
+      "Bash(git push * :*)",
+      "Bash(git push *--mirror*)",
+      "Bash(git push *--all*)",
+      "Bash(gh api *pulls/*/merge*)",
+      "Bash(gh api *DELETE*)",
+      "Bash(gh api *PUT*)"
+    ]
+  }
+}
