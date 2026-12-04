@@ -624,7 +624,7 @@ let
             out, rc = "/var/lib/gym-run/judge.out", "/var/lib/gym-run/judge.rc"
             machine.succeed(f"mkdir -p /var/lib/gym-run && rm -f {out} {rc}")
             machine.succeed(
-                "systemd-run --unit=gym-judge --collect --quiet -E PATH -E PLANARIAN_GYM_CATALOG "
+                "systemd-run --unit=gym-judge --collect --quiet -E PATH -E PLANARIAN_GYM_CATALOG -E PLANARIAN_GYM_BOOT_LOADER "
                 f"sh -c '{gym} judge --id {ID} > {out} 2>&1; echo $? > {rc}'"
             )
             while True:
@@ -640,6 +640,18 @@ let
                             print(f"{label}: not readable ({e2})")
                     raise Exception("the guest stopped answering while the judge ran (see the log above)")
                 if done.strip():
+                    print(machine.succeed(f"cat {out}"))
+                    assert done.strip() == "0", f"judge exited {done.strip()}"
+                    return
+                # No status yet: the judge is running, or it was killed before it wrote one
+                # (polled forever otherwise). Read the status again after the unit is seen
+                # inactive, since the unit ends just after the status is written.
+                active = machine.execute("systemctl is-active gym-judge || true", timeout=90)[1].strip()
+                if active not in ("active", "activating", "deactivating"):
+                    _, done = machine.execute(f"cat {rc} 2>/dev/null || true", timeout=90)
+                    if not done.strip():
+                        print("judge output so far:\n" + machine.execute(f"cat {out}", timeout=60)[1])
+                        raise Exception(f"the judge ended without an exit status (gym-judge is {active})")
                     print(machine.succeed(f"cat {out}"))
                     assert done.strip() == "0", f"judge exited {done.strip()}"
                     return

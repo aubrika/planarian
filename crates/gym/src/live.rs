@@ -288,6 +288,19 @@ fn sh(cmd: &str) -> bool {
     Command::new("sh").arg("-c").arg(cmd).status().map(|s| s.success()).unwrap_or(false)
 }
 
+/// Run a step's `systemctl` (the bounded `unit_cmd` prefix): a command that ran
+/// to a failure of its own is for the entry to see (a unit already gone), but
+/// one `timeout` ended (exit 124, or 137 after the kill) is a stalled user bus,
+/// and the fault the step was to inject was not injected, so the step fails
+/// rather than letting an entry pass on a unit that was never touched.
+fn sh_bounded(cmd: &str, what: &str) -> Result<(), String> {
+    match Command::new("sh").arg("-c").arg(cmd).status() {
+        Ok(s) if matches!(s.code(), Some(124 | 137)) => Err(format!("{what}: timed out (a stalled user bus?): {cmd}")),
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!("{what}: {e}")),
+    }
+}
+
 fn sh_out(cmd: &str) -> String {
     Command::new("sh")
         .arg("-c")
@@ -946,7 +959,7 @@ fn run_step(cfg: &FileConfig, st: &T, actor: &str) -> Result<(), String> {
         "kill_unit" => {
             let (ctl, name) = unit_cmd(&unit(&get("unit")));
             let sig = st.get("signal").and_then(T::as_str).unwrap_or("SIGKILL");
-            sh(&format!("{ctl} kill --signal={sig} {name}"));
+            sh_bounded(&format!("{ctl} kill --signal={sig} {name}"), "kill_unit")?;
         }
         "oom" => {
             // The kernel's OOM killer, in the unit's own cgroup: its limit set
@@ -973,7 +986,7 @@ fn run_step(cfg: &FileConfig, st: &T, actor: &str) -> Result<(), String> {
         }
         "stop_unit_out_of_band" => {
             let (ctl, name) = unit_cmd(&unit(&get("unit")));
-            sh(&format!("{ctl} stop {name}"));
+            sh_bounded(&format!("{ctl} stop {name}"), "stop_unit_out_of_band")?;
         }
         "set_knob" | "set_persistent_knob" if get("knob") == "probe_delay" => {
             // The probe itself stalls, connecting included: drop the packets
@@ -1894,6 +1907,16 @@ mod tests {
     /// A user unit is reached through a `systemctl --user --machine=` that is
     /// bounded (a stalled user bus must fail the step, not hold the entry); a
     /// system unit's `systemctl` is plain.
+    #[test]
+    fn a_step_command_that_timeout_ended_fails_the_step() {
+        // `timeout` ends it (exit 124): the fault was not injected.
+        let e = sh_bounded("timeout --kill-after=1 1 sleep 5", "kill_unit").unwrap_err();
+        assert!(e.contains("kill_unit") && e.contains("timed out"), "{e}");
+        // A failure of the command's own (a unit already gone) is for the entry.
+        assert!(sh_bounded("exit 1", "kill_unit").is_ok());
+        assert!(sh_bounded("true", "kill_unit").is_ok());
+    }
+
     #[test]
     fn a_user_unit_is_reached_through_a_bounded_systemctl() {
         let (ctl, name) = unit_cmd(&unit("service@1000:pipewire"));
