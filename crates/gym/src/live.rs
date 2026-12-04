@@ -807,7 +807,8 @@ fn unit_cmd(u: &UnitId) -> (String, String) {
     };
     match u.scope {
         Scope::User { uid, .. } => (
-            format!("systemctl --user --machine={}@", user_for(&format!("user:{uid}"))),
+            // Bounded: a stalled user bus fails the step, not the whole entry.
+            format!("timeout --kill-after=5 60 systemctl --user --machine={}@", user_for(&format!("user:{uid}"))),
             format!("{}.{suffix}", u.name),
         ),
         Scope::System => ("systemctl".into(), format!("{}.{suffix}", u.name)),
@@ -1883,5 +1884,23 @@ pub fn main(args: &[String], entries: &[T]) -> i32 {
             0
         }
         other => die(&format!("unknown vm command {other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A user unit is reached through a `systemctl --user --machine=` that is
+    /// bounded (a stalled user bus must fail the step, not hold the entry); a
+    /// system unit's `systemctl` is plain.
+    #[test]
+    fn a_user_unit_is_reached_through_a_bounded_systemctl() {
+        let (ctl, name) = unit_cmd(&unit("service@1000:pipewire"));
+        assert!(ctl.starts_with("timeout --kill-after=5 60 systemctl --user --machine="), "{ctl}");
+        assert_eq!(name, "pipewire.service");
+        let (ctl, name) = unit_cmd(&unit("service:gym-web"));
+        assert_eq!(ctl, "systemctl");
+        assert_eq!(name, "gym-web.service");
     }
 }
