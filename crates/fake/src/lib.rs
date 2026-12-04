@@ -245,6 +245,8 @@ pub struct World {
     pub observe_many_calls: u64,
     /// How many single-unit `observe` commands were run (`observe_many` is one command, counted above).
     pub observe_single_calls: u64,
+    /// Units that make a batched `observe_many` command fail as a whole (a name `systemctl show` cannot handle, a hang): every answer is `Failed`; asked alone, that unit fails and the others answer.
+    pub batch_poison: BTreeSet<UnitId>,
     /// How many times the sessions were listed (`loginctl list-sessions`, a process each on the real backend).
     pub session_lists: u64,
     /// What a systemd command (`list`, `observe`, `ended_by`, one
@@ -917,6 +919,9 @@ impl UnitBackend for Fake {
         w.observe_single_calls += 1;
         w.now = Timestamp(w.now.0 + w.command_cost.0);
         *w.observe_counts.entry(id.clone()).or_default() += 1;
+        if w.batch_poison.contains(id) {
+            return Err(Outcome::Failed("systemctl show: cannot handle this unit (scripted)".into()));
+        }
         if w.observe_fails.contains(id) {
             return Err(Outcome::Unknown("cannot observe it (scripted)".into()));
         }
@@ -930,6 +935,12 @@ impl UnitBackend for Fake {
         let mut w = self.w();
         w.observe_many_calls += 1;
         w.now = Timestamp(w.now.0 + w.command_cost.0);
+        if ids.iter().any(|id| w.batch_poison.contains(id)) {
+            return ids
+                .iter()
+                .map(|_| (Err(Outcome::Failed("systemctl show failed as a whole (scripted)".into())), None))
+                .collect();
+        }
         ids.iter()
             .map(|id| {
                 *w.observe_counts.entry(id.clone()).or_default() += 1;

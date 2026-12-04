@@ -16,7 +16,7 @@ None is a retry loop and no tick calls the backend again unless it acted
 
 | Source | Command | Per tick | Grows with |
 | --- | --- | --- | --- |
-| `Assembler::observe` | `systemctl show` for all the manifest's system units in one command (`observe_many`, D28; a user manager's units one at a time) | 1 (+ user units) | nothing (was N) |
+| `Assembler::observe` | `systemctl show` for all the manifest's system units in one command (`observe_many`, D28; a user manager's units one at a time). Only when that command fails: each unit alone, for at most 5 s | 1 (+ user units) | nothing (was N) |
 | `Core::observe` → sessions | `loginctl list-sessions` once (`foreground_in` works on the sessions the tick listed; D28), and `loginctl show-session` per session | 1 + 1 per session | logged-in sessions (was 2 + 2 per session) |
 | `Core::residue` | `systemctl show -p Id,NRestarts` (one for all the Security services; D27) | 1 if S > 0 | nothing (was S + one per hold unit, a hold unit for every managed network tool and every unmanaged instance) |
 | `refresh_unmanaged` | `systemctl list-units` (cached once a tick) | 1 if a template tool is exported | nothing |

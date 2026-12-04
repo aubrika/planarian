@@ -29,6 +29,11 @@ pub const HARDWARE_CADENCE: Millis = Millis::secs(60);
 pub const HARDWARE_CADENCE_BATTERY: Millis = Millis::secs(300);
 /// Warn if a tick takes longer than this (§10).
 pub const TICK_BUDGET: Millis = Millis(500);
+/// When the batched `systemctl show` itself fails (a non-zero exit, a timeout),
+/// the system units are asked one at a time, for at most this long: the units
+/// not reached in time stay `Unknown`, so a hung systemd costs a tick this and
+/// not a timeout per unit.
+pub const BATCH_FALLBACK_BUDGET: Millis = Millis::secs(5);
 
 pub use planarian_schema::Manifest;
 
@@ -285,8 +290,24 @@ impl Assembler {
         let unknown = |e: planarian_schema::Outcome| Observed::Unknown { since, reason: format!("backend: {e:?}") };
         if !system.is_empty() {
             let ids: Vec<UnitId> = system.into_iter().cloned().collect();
-            for (id, (r, _)) in ids.iter().zip(b.units().observe_many(&ids)) {
-                out.insert(id.clone(), r.unwrap_or_else(unknown));
+            let answers = b.units().observe_many(&ids);
+            // The command itself failed (every unit's answer is `Failed`; a
+            // name the output does not account for is `Unknown` for that name
+            // alone): one bad unit or a timeout must not blind the whole
+            // manifest, so each is asked alone, within `BATCH_FALLBACK_BUDGET`.
+            let batch_failed =
+                ids.len() > 1 && answers.iter().all(|(r, _)| matches!(r, Err(planarian_schema::Outcome::Failed(_))));
+            if batch_failed {
+                let started = b.clock().now();
+                for (id, (first, _)) in ids.iter().zip(answers) {
+                    let spent = b.clock().now().0.saturating_sub(started.0);
+                    let r = if spent < BATCH_FALLBACK_BUDGET.0 { b.units().observe(id) } else { first };
+                    out.insert(id.clone(), r.unwrap_or_else(unknown));
+                }
+            } else {
+                for (id, (r, _)) in ids.iter().zip(answers) {
+                    out.insert(id.clone(), r.unwrap_or_else(unknown));
+                }
             }
         }
         for id in other {

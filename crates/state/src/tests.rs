@@ -452,3 +452,73 @@ fn a_tick_lists_the_sessions_once() {
     let (s, _) = tick(&fake, &mut a);
     assert!(s.conditions.contains(&Condition::Foreground { session: "c1".into() }), "{:?}", s.conditions);
 }
+
+/// One unit that makes the batched `systemctl show` fail (a name it cannot
+/// handle, a hang) must not blind the manifest: each unit is asked alone that
+/// tick, so only the offender stays Unknown; the next tick tries the batch
+/// again. The fallback is bounded: a hung systemd costs the tick the budget,
+/// not a timeout per unit.
+#[test]
+fn a_failing_batch_falls_back_to_asking_each_unit_alone() {
+    let (fake, mut a) = rig();
+    tick(&fake, &mut a);
+    let (s0, defs) = tick(&fake, &mut a);
+    let web = UnitId::service("gym-web");
+    fake.w().batch_poison.insert(web.clone());
+    {
+        let mut w = fake.w();
+        w.observe_single_calls = 0;
+        w.observe_many_calls = 0;
+    }
+    let (s, _) = tick(&fake, &mut a);
+    assert!(matches!(s.units[&web].0, Observed::Unknown { .. }), "the offender is Unknown: {:?}", s.units[&web].0);
+    for u in defs.keys().filter(|u| **u != web && u.scope == Scope::System && u.kind == UnitKind::Service) {
+        assert_eq!(s.units[u].0, s0.units[u].0, "{u} keeps its real state");
+    }
+    let (single, many) = {
+        let w = fake.w();
+        (w.observe_single_calls, w.observe_many_calls)
+    };
+    assert_eq!(many, 1, "the batch is tried first");
+    assert!(single >= 2, "then each unit alone: {single}");
+    // The cause gone, the next tick is the one command again.
+    fake.w().batch_poison.clear();
+    {
+        let mut w = fake.w();
+        w.observe_single_calls = 0;
+        w.observe_many_calls = 0;
+    }
+    let (s, _) = tick(&fake, &mut a);
+    let (single, many) = {
+        let w = fake.w();
+        (w.observe_single_calls, w.observe_many_calls)
+    };
+    assert_eq!((single, many), (0, 1), "back to one command");
+    assert_eq!(s.units[&web].0, s0.units[&web].0);
+}
+
+#[test]
+fn the_fallback_after_a_failing_batch_is_bounded() {
+    let (fake, mut a) = rig();
+    tick(&fake, &mut a);
+    tick(&fake, &mut a);
+    fake.w().batch_poison.insert(UnitId::service("gym-web"));
+    {
+        let mut w = fake.w();
+        w.observe_single_calls = 0;
+        // Every systemd command takes 3 s (a hung systemd), as a timeout would.
+        w.command_cost = Millis::secs(3);
+    }
+    let (s, defs) = tick(&fake, &mut a);
+    let single = fake.w().observe_single_calls;
+    let units = defs.keys().filter(|u| u.scope == Scope::System && u.kind == UnitKind::Service).count() as u64;
+    assert!(units > 4);
+    assert!(single <= 3, "asked alone only while the budget lasts: {single} of {units}");
+    // The ones not reached are Unknown, never guessed.
+    assert!(
+        defs.keys()
+            .filter(|u| u.scope == Scope::System && u.kind == UnitKind::Service)
+            .any(|u| matches!(s.units[u].0, Observed::Unknown { .. })),
+        "units not reached stay Unknown"
+    );
+}
