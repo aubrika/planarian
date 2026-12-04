@@ -3,7 +3,10 @@
 A map of Planarian's core from four angles: the trust boundary, the
 transaction state machine, the policy decision, and the ledger. It lists
 every guarantee, what establishes it (a Verus proof, a Kani harness, or
-tests only), and what it rests on. Status as of 2026-10-29 (GA baseline).
+tests only), and what it rests on. Status as of 2026-12-03 (SPEC v4.6, main
+`45c7b68`): the invariant table, its d:a column and the totals agree with
+`verification-ratio.toml` and the output of `planarian-gym verification`. That
+closes review-reconciliation R16 (this file was its last lagging document).
 The detailed proof notes are in `verification.md`; the trusted
 assumptions in `assumptions.md`; the counts in `verification-ratio.toml`.
 
@@ -16,7 +19,7 @@ assumptions in `assumptions.md`; the counts in `verification-ratio.toml`.
 | **d:a** | The verification ratio: proof obligations **d**ischarged to obligations **a**ssumed, per invariant and summed. |
 | **trust count, \|𝒯\|** | The number of `assumptions.md` entries plus every `external_body` and `assume` site in the verified crates. |
 
-Today (SPEC v4.6; re-accounted once for v4.5 as §17a allows, and re-baselined on 2026-10-31 when I9, I24 and I25 were accounted): **d:a = 47:62, trust count = 37, internal-unproven count = 5.** The ratio counts proof
+Today (SPEC v4.6; re-accounted once for v4.5 as §17a allows, and re-baselined on 2026-10-31 when I9, I24 and I25 were accounted): **d:a = 52:63, trust count = 37, internal-unproven count = 5** (`planarian-gym verification`). 47:62 is the baseline of that re-baselining, which the ratchet in `verification-ratio.toml` still holds; I13 (3:2) and I17 (2:2) have been proved since, which is the whole difference. The ratio counts proof
 obligations, not the sets themselves, so it has its own name. In plain
 text, write V-base and T-base. (Until 2026-10-29 these were 0v, 0t,
 "0v:0t" and "the size of 0t"; the new names replace them everywhere,
@@ -73,7 +76,7 @@ whether the backends do what they report (P1).
 **Status:** **Proved** = discharged by Verus or Kani under the listed
 assumptions. **Tested** = tests and gym entries only (its proof phase in
 brackets). d:a counts per invariant, so a lemma that serves two
-invariants counts for both (47 counts, 45 distinct obligations).
+invariants counts for both (52 counts, 50 distinct obligations).
 
 | Id | Guarantee, in plain words | Status | Discharged by | Rests on | d:a |
 | --- | --- | --- | --- | --- | --- |
@@ -82,10 +85,10 @@ invariants counts for both (47 counts, 45 distinct obligations).
 | I3 | Garbage collection never removes known-good, previous, current, an in-flight candidate or the boot model. | Tested [D] | — | P1, P8 | 0:2 |
 | I4 | "Running" means desired Running, observed active, and every readiness probe passed on fresh evidence. | Tested | — | P6 | 0:1 |
 | **I5** | **Forbidden actions are unrepresentable; no setting turns a Reject into anything else.** | **Proved** | `decide`, `i5_autonomy_never_touches_reject`, `unauthorized_is_refused_first`, `core_is_never_a_target` | V1, V2, V3 | 4:3 |
-| **I6** | **At most one generation-changing transaction is active; nothing else runs during Activating, Published, Promoted or Reverting.** | **Proved** | `validate`, `apply`, `well_formed`, `i6_one_generation_active`, `compatible_exec`, `only_generations_publish`, `boot_only_never_activates` | V3–V6, P4 | 7:5 |
+| **I6** | **At most one generation-changing transaction is active; nothing else runs during Activating, Checking, Publishing, Published, Promoted or Reverting.** | **Proved** | `validate`, `apply`, `well_formed`, `i6_one_generation_active`, `compatible_exec`, `only_generations_publish`, `boot_only_never_activates` | V3–V6, P4 | 7:5 |
 | I7 | Every executed transition is logged with its proposal, facts, decision and outcome. | Tested | — | P4 | 0:1 |
 | **I8** | **An AskFirst transition runs only with an approval token bound to that exact candidate, re-checked before it runs.** | **Partly proved** (expiry) | `approval_tokens_expire_after_their_lifetime` (Kani) | P5 | 1:1 |
-| I9 | The model process can only submit proposals. | Phase E (no model yet) | — | — | — |
+| I9 | The model process can only submit proposals. | Tested [B, E] (no model yet) | — | P8 | 0:1 |
 | **I10** | **A change that alters a canonical probe never runs below AskFirst.** | **Proved** (decide half) | `i10_canonical_probe_changes_ask` | V1, U1 | 1:2 |
 | **I11** | **A session's combined effect is judged at least as strictly as any single step of it.** | **Proved** | `i11_non_routine_session_asks`, `i11_session_only_raises` | V1, V2 | 2:2 |
 | **I12** | **Every transaction reaches a terminal state; RecoveryFailed alerts and sets the interlock.** | **Proved, conditional** on G1–G4 | `i12_steps_terminate`, `i12_terminal_always_reachable`, `terminal_is_final`, `refusal_only_before_mutation`, `apply`, `recovery_table_follows_the_state_machine` (Kani), `watchdog_takes_over_only_when_it_should` (Kani), `step_allowed`, `add_interlock` | G1–G4, P1, P4, P7, V5 | 9:8 |
@@ -94,12 +97,14 @@ invariants counts for both (47 counts, 45 distinct obligations).
 | **I15** | **One owner per transaction; a stale epoch is refused; only the lease holder advances the journal.** | **Proved** | `validate`, `takeover_fences_out_the_previous_owner` (Kani) | P4, P7 | 2:2 |
 | **I16** | **No automatic revert, rollback or boot fallback goes below the security floor; going below needs an administrator.** | **Proved** (decide; bootloader by test) | `i16_below_floor_needs_administrator`, `administrator_class_only_on_ask_first` | V1, V2, P3 | 2:3 |
 | **I17** | **There is always at least one administrator.** | **Proved** (given root exists) | `is_administrator`, `i17_administrators_never_empty` | P8, U2 | 2:2 |
-| **I18** | **Every journal record commits to its predecessor's hash; a broken chain is detected on read.** | **Proved** (trusting SHA-256) | `follows`, `verify`, `next_link`, `appending_keeps_the_chain`, `an_edited_record_breaks_the_chain` | P5, P4 | 5:2 |
-| **I19** | **No principal approves its own proposal or grants itself a capability it lacks.** | **Proved** | `i19_no_self_approval`, `may_approve`, `may_grant` | V1 | 3:1 |
+| **I18** | **Every journal record commits to its predecessor's hash; a broken chain is detected on read.** | **Proved** (trusting SHA-256) | `follows`, `verify`, `next_link`, `appending_keeps_the_chain`, `an_edited_record_breaks_the_chain` | P5, P4, U4 | 5:3 |
+| **I19** | **No principal approves its own proposal or grants itself a capability it lacks.** | **Proved** | `i19_no_self_approval`, `may_approve`, `may_grant` | V1, U2, U5 | 3:3 |
 | I20 | No agent starts while planarian-ready.target is not reached, in every failure posture. | Tested | — | P6, P8 | 0:2 |
-| **I21** | **Nothing irreversible, or that could lose a session, data or connectivity, runs without asking, unless only your own session is affected; another user's session needs an administrator.** | **Proved** | `global_floors`, `own_session_is_per_session` | V1, V2, U1 | 2:3 |
-| **I22** | **Generation changes, garbage collection, driver binding, clearing the interlock and overriding a Security unit are administrator operations; a Security unit is changed without asking only to restore it; the unattributed actor holds no authority, and an agent exactly its user's (§11).** | **Proved** | `users_cannot_change_generations`, `only_administrators_resolve`, `security_override_held_for_administrator`, `security_restart_runs_alone_only_to_restore`, `agents_and_unattributed_are_refused` | V1, P8, U1 | 5:3 |
+| **I21** | **Nothing irreversible, or that could lose a session, data or connectivity, runs without asking, unless only your own session is affected; another user's session needs an administrator.** | **Proved** | `global_floors`, `own_session_is_per_session` | V1, V2, U1, U5 | 2:4 |
+| **I22** | **Generation changes, garbage collection, driver binding, clearing the interlock and overriding a Security unit are administrator operations; a Security unit is changed without asking only to restore it; the unattributed actor holds no authority, and an agent exactly its user's (§11).** | **Proved** | `users_cannot_change_generations`, `only_administrators_resolve`, `security_override_held_for_administrator`, `security_restart_runs_alone_only_to_restore`, `agents_and_unattributed_are_refused` | V1, P8, U1, U2 | 5:4 |
 | **I23** | **A generation commits only after its boot entry is written and promoted; runtime operations never publish, promote or revert; the override file is replaced only by compare-and-swap.** | **Proved** | `generations_commit_after_promotion`, `runtime_never_reverts`, `override_swap_never_overwrites_a_third_party` (Kani) | P3 | 3:1 |
+| I24 | An agent's authority is bound to the one `AgentStarted` record for the unit instance it runs in, identified by that instance (not by name); a second start under the same name neither rebinds a running agent nor is journaled before it has succeeded. | Tested | — | P4, P6, U5 | 0:3 |
+| I25 | Post-commit bookkeeping (security-floor derivation, the committed generation's override content, session accounting) runs on every path that writes `Committed` for a generation transaction; a commit whose floor record cannot be appended does not commit. | Tested | — | P1, P4 | 0:2 |
 
 ## 3. Every formal obligation
 
@@ -234,7 +239,7 @@ What the proofs say about this picture:
 - **RecoveryFailed is loud** (`apply`): entering it always sets the
   interlock, which stops further autonomous mutation until an administrator
   resolves it (`only_administrators_resolve`).
-- **Exclusive states** (I6): Activating, Published, Promoted and Reverting
+- **Exclusive states** (I6): Activating, Checking, Publishing, Published, Promoted and Reverting
   run alone. While a generation transaction awaits a boot, unit and device
   repairs may still run.
 
@@ -308,7 +313,7 @@ none is proved yet.
   the evaluated generation (U1). `exec` enters Verus in Phase C; today it
   has Kani on its pure decisions and property tests that crash the kernel
   at each of 15 points.
-- **Tested-only invariants:** I1–I4, I7, I20. I13 is partly proved (the residue classifier, by Kani; the incident manager's refusal to target an overridden unit by test) and I17 is proved (v4.6).
+- **Tested-only invariants:** I1–I4, I7, I9, I20, I24 and I25. I13 is partly proved (the residue classifier, by Kani; the incident manager's refusal to target an overridden unit by test) and I17 is proved (v4.6).
 - **`schema::digest`** is property-tested, not proved.
 - **Every proved obligation now counts.** Fourteen counted toward
   nothing at GA. Four were mapped to I6 and I12, and the other ten
@@ -406,12 +411,13 @@ What each phase moves from 𝒯 (or from "tested") into 𝒱:
 What never moves: hardware and firmware, the hash function, the people
 who approve, and the proof tools themselves. The last is worth saying
 plainly: Verus, Z3 and the Rust compiler are trusted today, but
-`assumptions.md` does not list them, so the trust count does not count
-them. Whether it should is an open question. The end state is the
+`assumptions.md` lists them (V8 Verus, V9 Z3, V10 rustc, and V11 Kani/CBMC), so
+the trust count counts them. The end state is the
 formula from §0 taken seriously: 𝒯 shrinks toward that floor while 𝒱
 grows, so |𝒯|/|𝒱| falls, and |𝒯| never reaches zero.
 
-Four invariants have no proof scheduled even in the end state: I4 and I20
+Five invariants have no proof scheduled even in the end state: I4 and I20
 depend on what services and the init system report (I20 becomes provable
-once the supervisor is Planarian's own, in D, if the SPEC adds it), and
-I7's completeness is a property of `exec` that C could take on.
+once the supervisor is Planarian's own, in D, if the SPEC adds it); I7's
+completeness is a property of `exec` that C could take on; and I24 and I25
+(v4.6) are tested in A, with no proof scheduled for them in §17a.
