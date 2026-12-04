@@ -108,7 +108,7 @@ system Nimbus Sans Regular font; set its `FONT` path for another environment.
 identity overview. These tools are only needed for regeneration; the supplied
 assets are ready to use.
 
-## License
+## License and trademark
 
-The identity kit is reserved, not under the repository's MPL-2.0. See
-`LICENSE` in this directory.
+The kit is under the repository's MPL-2.0. The name and mark identify the
+project; see `TRADEMARK.md` in this directory.

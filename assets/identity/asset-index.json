@@ -3,14 +3,9 @@
   "version": "1.2",
   "files": [
     {
-      "path": "LICENSE",
-      "bytes": 575,
-      "sha256": "0cc54c12faa959461624a9eeefd4c6045b170e2961dbe8128c43f18fd67dddb1"
-    },
-    {
       "path": "README.md",
-      "bytes": 6204,
-      "sha256": "b732b462ea3fb682da8d31bc527f5445ba90d4066012af36269a2f4274d3752d"
+      "bytes": 6240,
+      "sha256": "a1fa8aca12e7bce044cbf2c888d56f503fbf7f45d8a953d616f7795d65310dfb"
     },
     {
       "path": "animations/README.md",
@@ -651,6 +646,11 @@
       "path": "wordmarks/planarian-stacked-light.svg",
       "bytes": 5270,
       "sha256": "0bb93349356145d75b4470f1b4c99634dd415f0d89128b032cce41ccedc27954"
+    },
+    {
+      "path": "TRADEMARK.md",
+      "bytes": 694,
+      "sha256": "d7c69e5c92ecb17565f3935128740fe4685227d481a844eba8711b4113a409a6"
     }
   ]
 }
