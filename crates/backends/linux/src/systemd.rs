@@ -200,6 +200,16 @@ pub fn observed_from(props: &BTreeMap<String, String>, now: Timestamp) -> Observ
     match get("ActiveState") {
         "active" => Observed::Active,
         "failed" => Observed::Failed(Reason::ExitCode(get("ExecMainStatus").parse().unwrap_or(1))),
+        // A unit that ended and waits out its `RestartSec` is `activating`
+        // with `SubState=auto-restart`: it is down, and it ended (the exit
+        // that sent it there is in `ExecMainStatus`), not starting. Read as
+        // Failed, it is held and repaired as a failed unit is (the incident
+        // manager defers to systemd within its restart policy, §13); read as
+        // Transitioning it would pass for a start (D29's second look) and a
+        // crashed network tool would go unheld for its whole restart delay.
+        "activating" if get("SubState") == "auto-restart" => {
+            Observed::Failed(Reason::ExitCode(get("ExecMainStatus").parse().unwrap_or(1)))
+        }
         "inactive" | "dead" => Observed::Bound,
         "activating" | "deactivating" | "reloading" | "refreshing" | "maintenance" => {
             Observed::Transitioning { from: Box::new(Observed::Bound), since: now }
@@ -753,6 +763,43 @@ ExecMainStatus=0
         let got = observe_many_from(&names(&["a.service", "b.service"]), true, clash, "", Timestamp(0));
         assert_eq!(got[0].0, Ok(Observed::Active));
         assert!(matches!(&got[1].0, Err(Outcome::Unknown(w)) if w.contains("more than one")), "{:?}", got[1]);
+    }
+
+    /// A crashed unit waiting out its `RestartSec` is `ActiveState=activating`
+    /// with `SubState=auto-restart`: down, so Failed (held and repaired as a
+    /// failed unit is), never Transitioning, which D29's second look takes for
+    /// a start (§12d: a crashed VPN with Restart=on-failure must be held for
+    /// its whole restart delay). A start (`SubState=start`, `start-pre`) and
+    /// `deactivating` stay Transitioning. The same through the batch.
+    #[test]
+    fn a_unit_waiting_to_restart_is_failed_and_one_starting_is_transitioning() {
+        let o = |s: &str| observed_from(&parse_show(s), Timestamp(0));
+        assert_eq!(
+            o("LoadState=loaded\nActiveState=activating\nSubState=auto-restart\nExecMainStatus=9\n"),
+            Observed::Failed(Reason::ExitCode(9))
+        );
+        assert_eq!(
+            o("LoadState=loaded\nActiveState=activating\nSubState=auto-restart\n"),
+            Observed::Failed(Reason::ExitCode(1)),
+            "no ExecMainStatus: the same default as a failed unit's"
+        );
+        for sub in ["start", "start-pre", "start-post"] {
+            assert!(
+                matches!(
+                    o(&format!("LoadState=loaded\nActiveState=activating\nSubState={sub}\n")),
+                    Observed::Transitioning { .. }
+                ),
+                "{sub}"
+            );
+        }
+        assert!(matches!(
+            o("LoadState=loaded\nActiveState=deactivating\nSubState=stop-sigterm\n"),
+            Observed::Transitioning { .. }
+        ));
+        let text = "Id=vpn.service\nNames=vpn.service\nLoadState=loaded\nActiveState=activating\nSubState=auto-restart\nExecMainStatus=1\n\nId=web.service\nNames=web.service\nLoadState=loaded\nActiveState=activating\nSubState=start\n";
+        let got = observe_many_from(&names(&["vpn.service", "web.service"]), true, text, "", Timestamp(0));
+        assert_eq!(got[0].0, Ok(Observed::Failed(Reason::ExitCode(1))));
+        assert!(matches!(got[1].0, Ok(Observed::Transitioning { .. })));
     }
 
     #[test]

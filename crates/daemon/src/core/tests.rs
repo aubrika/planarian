@@ -3078,6 +3078,14 @@ fn a_tool_that_started_after_the_tick_read_it_is_not_held_or_alarmed() {
     assert_eq!(r.calls("hold(service:gym-web)"), 0, "held a unit that was starting: {:?}", r.core.notices);
     assert_eq!(alarms(&r), 0, "{:?}", r.core.notices);
     assert!(!r.fake.w().held.contains(&web) && r.core.ledger().holds().is_empty());
+    // Waiting out its restart delay at the second look (systemd's
+    // `activating`/`auto-restart`, which the real backend reads as Failed): a
+    // crashed unit is down, not starting: held and alarmed.
+    let mut r = down();
+    r.fake.w().set_after_observe.insert(web.clone(), Observed::Failed(Reason::ExitCode(9)));
+    r.ticks(1);
+    assert!(r.fake.w().held.contains(&web), "a unit waiting to restart was let off: {:?}", r.core.notices);
+    assert_eq!(alarms(&r), 1, "{:?}", r.core.notices);
     // Still down at the second look: held, alarmed once.
     let mut r = down();
     r.ticks(1);
