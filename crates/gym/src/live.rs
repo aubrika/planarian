@@ -288,15 +288,15 @@ fn sh(cmd: &str) -> bool {
     Command::new("sh").arg("-c").arg(cmd).status().map(|s| s.success()).unwrap_or(false)
 }
 
-/// Run a step's `systemctl` (the bounded `unit_cmd` prefix): a command that ran
-/// to a failure of its own is for the entry to see (a unit already gone), but
-/// one `timeout` ended (exit 124, or 137 after the kill) is a stalled user bus,
-/// and the fault the step was to inject was not injected, so the step fails
-/// rather than letting an entry pass on a unit that was never touched.
+/// Run a step's `systemctl` (the bounded `unit_cmd` prefix). Any failure fails
+/// the step, so an entry cannot pass on a unit its fault never touched (a kill
+/// that did not happen satisfies a `no_txn_on` check vacuously); one `timeout`
+/// ended (exit 124, or 137 after the kill) says so, a stalled user bus.
 fn sh_bounded(cmd: &str, what: &str) -> Result<(), String> {
     match Command::new("sh").arg("-c").arg(cmd).status() {
+        Ok(s) if s.success() => Ok(()),
         Ok(s) if matches!(s.code(), Some(124 | 137)) => Err(format!("{what}: timed out (a stalled user bus?): {cmd}")),
-        Ok(_) => Ok(()),
+        Ok(s) => Err(format!("{what}: {s}: {cmd}")),
         Err(e) => Err(format!("{what}: {e}")),
     }
 }
@@ -1912,8 +1912,9 @@ mod tests {
         // `timeout` ends it (exit 124): the fault was not injected.
         let e = sh_bounded("timeout --kill-after=1 1 sleep 5", "kill_unit").unwrap_err();
         assert!(e.contains("kill_unit") && e.contains("timed out"), "{e}");
-        // A failure of the command's own (a unit already gone) is for the entry.
-        assert!(sh_bounded("exit 1", "kill_unit").is_ok());
+        // Any other failure fails the step too, with its own message.
+        let e = sh_bounded("exit 1", "kill_unit").unwrap_err();
+        assert!(e.contains("kill_unit") && !e.contains("timed out"), "{e}");
         assert!(sh_bounded("true", "kill_unit").is_ok());
     }
 
