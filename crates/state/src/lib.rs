@@ -29,6 +29,15 @@ pub const HARDWARE_CADENCE: Millis = Millis::secs(60);
 pub const HARDWARE_CADENCE_BATTERY: Millis = Millis::secs(300);
 /// Warn if a tick takes longer than this (§10).
 pub const TICK_BUDGET: Millis = Millis(500);
+/// When the batched `systemctl show` itself fails (a non-zero exit, a timeout),
+/// the system units are asked one at a time, and no new call is made once this
+/// much of the fallback is spent: the units not reached stay `Unknown`. The
+/// budget bounds the number of calls, not the last one: with systemd hung a
+/// tick costs about 20 s (the batch's 10 s timeout, plus one single call of up
+/// to 10 s started inside the budget), not a timeout per unit; a persistent bad
+/// name costs N + 1 processes a tick (the batch and each unit alone) for as long
+/// as it lasts.
+pub const BATCH_FALLBACK_BUDGET: Millis = Millis::secs(5);
 
 pub use planarian_schema::Manifest;
 
@@ -236,43 +245,79 @@ impl Assembler {
         }
     }
 
-    fn observe_unit<B: Backends>(
+    /// What the daemon itself can say of a unit without asking systemd: a
+    /// device, a filesystem, an external declaration, a session-bound unit.
+    /// `None` when systemd is to be asked.
+    fn local_observation<B: Backends>(
         &mut self,
         b: &B,
         def: &UnitDef,
         devices: &BTreeMap<UnitId, Option<DriverRef>>,
-    ) -> Observed {
+    ) -> Option<Observed> {
         let id = &def.id;
         let now = b.clock().now();
         if id.kind == UnitKind::Device {
             if id.name.starts_with("fs-") {
-                return Observed::Active; // a mounted filesystem; its probe judges space
+                return Some(Observed::Active); // a mounted filesystem; its probe judges space
             }
-            return match devices.get(id) {
+            return Some(match devices.get(id) {
                 None => Observed::Absent,
                 Some(None) => Observed::Detected,
                 Some(Some(d)) => {
                     self.known_drivers.insert(id.clone(), d.clone());
                     Observed::Bound
                 }
-            };
+            });
         }
         if id.name.starts_with("external:") {
-            return Observed::Active; // nothing local to observe; its probes decide
+            return Some(Observed::Active); // nothing local to observe; its probes decide
         }
         if let Some((target, within)) = def.probes.iter().find_map(|p| match &p.kind {
             ProbeKind::SessionTarget { target, within } => Some((target.clone(), *within)),
             _ => None,
         }) {
-            return match self.session_of(id) {
+            return Some(match self.session_of(id) {
                 Some(s) => self.observe_session_target(b, &target, within, now, s),
                 None => Observed::Absent,
-            };
+            });
         }
-        match b.units().observe(id) {
-            Ok(o) => o,
-            Err(e) => Observed::Unknown { since: now, reason: format!("backend: {e:?}") },
+        None
+    }
+
+    /// What systemd says of these units: one command for the system units
+    /// (`observe_many`), the others (a user manager's) one at a time. A unit
+    /// whose answer could not be read is `Unknown`, never guessed.
+    fn observe_in_systemd<B: Backends>(&self, b: &B, ids: &[UnitId]) -> BTreeMap<UnitId, Observed> {
+        let mut out = BTreeMap::new();
+        let (system, other): (Vec<&UnitId>, Vec<&UnitId>) = ids.iter().partition(|u| u.scope == Scope::System);
+        let since = b.clock().now();
+        let unknown = |e: planarian_schema::Outcome| Observed::Unknown { since, reason: format!("backend: {e:?}") };
+        if !system.is_empty() {
+            let ids: Vec<UnitId> = system.into_iter().cloned().collect();
+            let answers = b.units().observe_many(&ids);
+            // The command itself failed (every unit's answer is `Failed`; a
+            // name the output does not account for is `Unknown` for that name
+            // alone): one bad unit or a timeout must not blind the whole
+            // manifest, so each is asked alone, within `BATCH_FALLBACK_BUDGET`.
+            let batch_failed =
+                ids.len() > 1 && answers.iter().all(|(r, _)| matches!(r, Err(planarian_schema::Outcome::Failed(_))));
+            if batch_failed {
+                let started = b.clock().now();
+                for (id, (first, _)) in ids.iter().zip(answers) {
+                    let spent = b.clock().now().0.saturating_sub(started.0);
+                    let r = if spent < BATCH_FALLBACK_BUDGET.0 { b.units().observe(id) } else { first };
+                    out.insert(id.clone(), r.unwrap_or_else(unknown));
+                }
+            } else {
+                for (id, (r, _)) in ids.iter().zip(answers) {
+                    out.insert(id.clone(), r.unwrap_or_else(unknown));
+                }
+            }
         }
+        for id in other {
+            out.insert(id.clone(), b.units().observe(id).unwrap_or_else(unknown));
+        }
+        out
     }
 
     /// The logind session a session-bound unit instance belongs to.
@@ -366,7 +411,7 @@ impl Assembler {
             conditions.insert(Condition::SessionEstablished { uid: Some(s.uid), seated: s.seat.is_some() });
         }
         // §10 quiet mode: foreground work in a live session.
-        for sid in b.sessions().foreground() {
+        for sid in b.sessions().foreground_in(&self.sessions) {
             if self.sessions.iter().any(|s| s.id == sid && s.establishes()) {
                 conditions.insert(Condition::Foreground { session: sid });
             }
@@ -386,9 +431,20 @@ impl Assembler {
 
         let defs = self.defs();
         let mut observed: BTreeMap<UnitId, Observed> = BTreeMap::new();
+        // What is local first, then every other unit in one command (a
+        // process per unit, every tick, was the idle budget's, SPEC §21).
+        let mut ask: Vec<UnitId> = vec![];
         for def in defs.values() {
-            let o = self.observe_unit(b, def, &devices);
-            match &o {
+            match self.local_observation(b, def, &devices) {
+                Some(o) => {
+                    observed.insert(def.id.clone(), o);
+                }
+                None => ask.push(def.id.clone()),
+            }
+        }
+        observed.extend(self.observe_in_systemd(b, &ask));
+        for def in defs.values() {
+            match &observed[&def.id] {
                 Observed::Failed(_) => {
                     self.failed_since.entry(def.id.clone()).or_insert(now);
                 }
@@ -396,7 +452,6 @@ impl Assembler {
                     self.failed_since.remove(&def.id);
                 }
             }
-            observed.insert(def.id.clone(), o);
         }
 
         // Probes that are due. SystemdActive and SessionTarget are answered here;
