@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -286,6 +287,24 @@ fn die(m: &str) -> ! {
 
 fn sh(cmd: &str) -> bool {
     Command::new("sh").arg("-c").arg(cmd).status().map(|s| s.success()).unwrap_or(false)
+}
+
+/// Run a step's `systemctl` (the bounded `unit_cmd` prefix). Any failure fails
+/// the step, so an entry cannot pass on a unit its fault never touched (a kill
+/// that did not happen satisfies a `no_txn_on` check vacuously); one `timeout`
+/// ended (exit 124, or 137 after the kill) says so, a stalled user bus.
+fn sh_bounded(cmd: &str, what: &str) -> Result<(), String> {
+    match Command::new("sh").arg("-c").arg(cmd).status() {
+        Ok(s) if s.success() => Ok(()),
+        // 124: `timeout` ended it; 137: a shell reports the KILL that followed; and a
+        // plain signal 9, which is what GNU timeout leaves when the shell exec'd
+        // it and it had to KILL the child (it re-raises the signal on itself).
+        Ok(s) if matches!(s.code(), Some(124 | 137)) || s.signal() == Some(9) => {
+            Err(format!("{what}: timed out (a stalled user bus?): {cmd}"))
+        }
+        Ok(s) => Err(format!("{what}: {s}: {cmd}")),
+        Err(e) => Err(format!("{what}: {e}")),
+    }
 }
 
 fn sh_out(cmd: &str) -> String {
@@ -807,7 +826,8 @@ fn unit_cmd(u: &UnitId) -> (String, String) {
     };
     match u.scope {
         Scope::User { uid, .. } => (
-            format!("systemctl --user --machine={}@", user_for(&format!("user:{uid}"))),
+            // Bounded: a stalled user bus fails the step, not the whole entry.
+            format!("timeout --kill-after=5 60 systemctl --user --machine={}@", user_for(&format!("user:{uid}"))),
             format!("{}.{suffix}", u.name),
         ),
         Scope::System => ("systemctl".into(), format!("{}.{suffix}", u.name)),
@@ -945,7 +965,7 @@ fn run_step(cfg: &FileConfig, st: &T, actor: &str) -> Result<(), String> {
         "kill_unit" => {
             let (ctl, name) = unit_cmd(&unit(&get("unit")));
             let sig = st.get("signal").and_then(T::as_str).unwrap_or("SIGKILL");
-            sh(&format!("{ctl} kill --signal={sig} {name}"));
+            sh_bounded(&format!("{ctl} kill --signal={sig} {name}"), "kill_unit")?;
         }
         "oom" => {
             // The kernel's OOM killer, in the unit's own cgroup: its limit set
@@ -972,7 +992,7 @@ fn run_step(cfg: &FileConfig, st: &T, actor: &str) -> Result<(), String> {
         }
         "stop_unit_out_of_band" => {
             let (ctl, name) = unit_cmd(&unit(&get("unit")));
-            sh(&format!("{ctl} stop {name}"));
+            sh_bounded(&format!("{ctl} stop {name}"), "stop_unit_out_of_band")?;
         }
         "set_knob" | "set_persistent_knob" if get("knob") == "probe_delay" => {
             // The probe itself stalls, connecting included: drop the packets
@@ -1883,5 +1903,49 @@ pub fn main(args: &[String], entries: &[T]) -> i32 {
             0
         }
         other => die(&format!("unknown vm command {other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A step's `systemctl` that fails fails the step, so an entry cannot pass
+    /// on a unit its fault never touched: `timeout` ending it says so (exit 124,
+    /// or 137 when the command ignores the TERM and the kill ends it), any other
+    /// failure has its own message.
+    #[test]
+    fn a_step_command_that_timeout_ended_fails_the_step() {
+        let e = sh_bounded("timeout --kill-after=1 1 sleep 5", "kill_unit").unwrap_err();
+        assert!(e.contains("kill_unit") && e.contains("timed out"), "{e}");
+        // The TERM ignored: `timeout` kills it, and the status is 137.
+        let e = sh_bounded("timeout --kill-after=1 1 sh -c \"trap '' TERM; sleep 5\"", "kill_unit").unwrap_err();
+        assert!(e.contains("kill_unit") && e.contains("timed out"), "{e}");
+        // The same with the shell exec'ing `timeout` (as `sh -c` does for a last
+        // command, which is the case under the nix build's shell): GNU timeout
+        // re-raises SIGKILL on itself, so there is no exit code, only a signal.
+        let e = sh_bounded("exec timeout --kill-after=1 1 sh -c \"trap '' TERM; sleep 5\"", "kill_unit").unwrap_err();
+        assert!(e.contains("kill_unit") && e.contains("timed out"), "{e}");
+        // The exit codes themselves (a shell that ran `timeout` as a child reports 137).
+        for code in [124, 137] {
+            let e = sh_bounded(&format!("exit {code}"), "kill_unit").unwrap_err();
+            assert!(e.contains("timed out"), "exit {code}: {e}");
+        }
+        let e = sh_bounded("exit 1", "kill_unit").unwrap_err();
+        assert!(e.contains("kill_unit") && !e.contains("timed out"), "{e}");
+        assert!(sh_bounded("true", "kill_unit").is_ok());
+    }
+
+    /// A user unit is reached through a `systemctl --user --machine=` that is
+    /// bounded (a stalled user bus must fail the step, not hold the entry); a
+    /// system unit's `systemctl` is plain.
+    #[test]
+    fn a_user_unit_is_reached_through_a_bounded_systemctl() {
+        let (ctl, name) = unit_cmd(&unit("service@1000:pipewire"));
+        assert!(ctl.starts_with("timeout --kill-after=5 60 systemctl --user --machine="), "{ctl}");
+        assert_eq!(name, "pipewire.service");
+        let (ctl, name) = unit_cmd(&unit("service:gym-web"));
+        assert_eq!(ctl, "systemctl");
+        assert_eq!(name, "gym-web.service");
     }
 }

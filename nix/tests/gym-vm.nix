@@ -615,6 +615,46 @@ let
                 candidate = "/run/booted-system" if name == "base" else f"/run/booted-system/specialisation/{name}"
                 machine.succeed(f"cmp ${gymPkg}/share/planarian/journal-kinds.json {candidate}/sw/share/planarian/journal-kinds.json")
         gym = "planarian-gym vm"
+        def run_judge():
+            # The judge runs detached and is polled from here, so a guest that stops
+            # answering fails the entry in minutes: `succeed` has no timeout in this
+            # driver, and a wedged guest held policy-daemon-session-drop-rebind until
+            # the test's own limit of an hour (three runs). The judge's own run time
+            # (the entry's window) is unchanged.
+            out, rc = "/var/lib/gym-run/judge.out", "/var/lib/gym-run/judge.rc"
+            machine.succeed(f"mkdir -p /var/lib/gym-run && rm -f {out} {rc}")
+            machine.succeed(
+                "systemd-run --unit=gym-judge --collect --quiet -E PATH -E PLANARIAN_GYM_CATALOG -E PLANARIAN_GYM_BOOT_LOADER "
+                f"sh -c '{gym} judge --id {ID} > {out} 2>&1; echo $? > {rc}'"
+            )
+            while True:
+                time.sleep(30)
+                try:
+                    _, done = machine.execute(f"cat {rc} 2>/dev/null || true", timeout=90)
+                except Exception as e:
+                    print(f"the guest stopped answering for 90 s while the judge ran: {e}")
+                    for label, cmd in (("judge output so far", f"cat {out}"), ("dmesg", "dmesg | tail -n 300")):
+                        try:
+                            print(f"{label}:\n" + machine.execute(cmd, timeout=60)[1])
+                        except Exception as e2:
+                            print(f"{label}: not readable ({e2})")
+                    raise Exception("the guest stopped answering while the judge ran (see the log above)")
+                if done.strip():
+                    print(machine.succeed(f"cat {out}"))
+                    assert done.strip() == "0", f"judge exited {done.strip()}"
+                    return
+                # No status yet: the judge is running, or it was killed before it wrote one
+                # (polled forever otherwise). Read the status again after the unit is seen
+                # inactive, since the unit ends just after the status is written.
+                active = machine.execute("systemctl is-active gym-judge || true", timeout=90)[1].strip()
+                if active not in ("active", "activating", "deactivating"):
+                    _, done = machine.execute(f"cat {rc} 2>/dev/null || true", timeout=90)
+                    if not done.strip():
+                        print("judge output so far:\n" + machine.execute(f"cat {out}", timeout=60)[1])
+                        raise Exception(f"the judge ended without an exit status (gym-judge is {active})")
+                    print(machine.succeed(f"cat {out}"))
+                    assert done.strip() == "0", f"judge exited {done.strip()}"
+                    return
         plan = json.loads(machine.succeed(f"{gym} plan --id {ID}"))
         print(plan)
         if any(s.startswith("unsupported") for s in plan["steps"]):
@@ -671,7 +711,7 @@ let
                 " ls -la /var/lib/planarian /var/lib/planarian/log 2>&1; timeout 10 planarian log -n 10 2>&1;"
                 " timeout 10 git -C /etc/nixos status --short 2>&1; tail -n 3 /etc/nixos/configuration.nix 2>&1"
             )[1])
-            print(machine.succeed(f"{gym} judge --id {ID} 2>&1"))
+            run_judge()
             # The sampler's status changes over the whole window (one line per change).
             print(machine.execute(
                 "echo 'status changes (sampler):'; jq -c '.status' /var/lib/gym-run/samples.jsonl 2>&1 | uniq | tail -n 40"
