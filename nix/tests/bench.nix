@@ -63,12 +63,33 @@ pkgs.testers.runNixOSTest {
 
     machine.wait_for_unit("planarian-ready.target")
     machine.wait_for_unit("bench-svc.service")
-    machine.succeed("mkdir -p /tmp/bench")
+    machine.succeed("mkdir -p /tmp/bench", timeout=120)
     report: dict = {}
+
+    def dump(why):
+        # What the guest still shows, bounded itself (a wedged guest answers
+        # nothing, and this must not hang too).
+        print(f"guest check: {why}")
+        for label, cmd in (("dmesg", "dmesg | tail -n 200"),
+                           ("processes", "ps -eo pid,etime,stat,cmd | grep -E 'xonotic|Xvfb|mangohud|timeout' | grep -v grep")):
+            try:
+                print(f"{label}:\n" + machine.execute(cmd, timeout=60)[1])
+            except Exception as e:
+                print(f"{label}: not readable ({e})")
+
+    def guest(cmd, t=120):
+        # Every command to the guest is bounded: `succeed` has no timeout in
+        # this driver, and a hung probe (run 47214944287) held a runner for
+        # the test's whole limit. A hang fails in minutes, with the guest log.
+        try:
+            return machine.succeed(cmd, timeout=t)
+        except Exception as e:
+            dump(f"{cmd[:100]!r}: {e}")
+            raise
 
     def units():
         # Planarian's own services, not the agents it launches.
-        listed = machine.succeed(
+        listed = guest(
             "systemctl list-units --all --plain --no-legend 'planariad.service' 'planarian-recovery.service' "
             "'planarian-op-*.service' | awk '{print $1}'").split()
         return sorted(set(listed) | {"planariad.service", "planarian-recovery.service"})
@@ -77,7 +98,7 @@ pkgs.testers.runNixOSTest {
         # R13: cgroup accounting, so child processes and op units count.
         out = {}
         for u in units():
-            show = dict(l.split("=", 1) for l in machine.succeed(
+            show = dict(l.split("=", 1) for l in guest(
                 f"systemctl show -p CPUUsageNSec -p MemoryCurrent -p ControlGroup -p MainPID -p InvocationID {u}").splitlines() if "=" in l)
             # A process in the cgroup may exit between listing it and reading
             # /proc (a short-lived child, such as a systemctl the daemon
@@ -86,11 +107,11 @@ pkgs.testers.runNixOSTest {
             # unit's CPU comes from the cgroup's own accounting, which keeps
             # what such a child used; only its context switches are lost.
             cg = show.get("ControlGroup", "")
-            procs = machine.succeed(f"cat /sys/fs/cgroup{cg}/cgroup.procs 2>/dev/null || true").split() if cg else []
-            rss = sum(int(x) for x in machine.succeed(
+            procs = guest(f"cat /sys/fs/cgroup{cg}/cgroup.procs 2>/dev/null || true").split() if cg else []
+            rss = sum(int(x) for x in guest(
                 "for p in " + " ".join(procs) + "; do sed -n 's/^VmRSS:[[:space:]]*\\([0-9]*\\).*/\\1/p' /proc/$p/status 2>/dev/null || true; done"
             ).split()) if procs else 0
-            sw = sum(int(x) for x in machine.succeed(
+            sw = sum(int(x) for x in guest(
                 "for p in " + " ".join(procs) + "; do cat /proc/$p/task/*/status 2>/dev/null || true; done"
                 " | sed -n 's/^\\(non\\)\\?voluntary_ctxt_switches:[[:space:]]*//p'").split()) if procs else 0
             if u == "planariad.service":
@@ -99,7 +120,7 @@ pkgs.testers.runNixOSTest {
                 # the cgroup, or is gone now, it crashed, and this fails.
                 main = show.get("MainPID", "0")
                 assert main != "0" and main in procs, f"planariad has no main process in its cgroup: {show}"
-                machine.succeed(f"kill -0 {main}")
+                guest(f"kill -0 {main}")
             num = lambda k: int(show[k]) if show.get(k, "").isdigit() else 0
             out[u] = (num("CPUUsageNSec"), rss, sw, num("MemoryCurrent"), show.get("InvocationID", ""))
         return out
@@ -150,45 +171,54 @@ pkgs.testers.runNixOSTest {
     # The demo: the benchmark demo Xonotic ships, else the first one found.
     # nixpkgs' xonotic installs xonotic-sdl (and xonotic-glx in some builds);
     # its data is a separate store path in the closure.
-    game = machine.succeed(
+    game = guest(
         "for b in xonotic-glx xonotic-sdl xonotic; do command -v $b && break; done").strip().splitlines()[0]
-    demos = machine.succeed(
+    demos = guest(
         "for p in $(nix-store -qR /run/current-system | grep -i xonotic); do"
         " find $p -name '*.pk3' 2>/dev/null; done | sort -u | while read f; do"
-        " unzip -Z1 $f 2>/dev/null | grep -i '^demos/.*\\.dem$'; done | sort -u || true").split()
+        " unzip -Z1 $f 2>/dev/null | grep -i '^demos/.*\\.dem$'; done | sort -u || true", 600).split()
     demo = next((d for d in demos if "keybench" in d), demos[0] if demos else None)
-    report["game"] = {"binary": game, "demos_found": demos, "demo": demo, "renderer": machine.succeed(
-        "xvfb-run -a glxinfo -B 2>/dev/null | grep -i 'renderer string' || true").strip()}
+    report["game"] = {"binary": game, "demos_found": demos, "demo": demo, "renderer": guest(
+        "timeout -k 10 120 xvfb-run -a glxinfo -B 2>/dev/null | grep -i 'renderer string' || true", 300).strip()}
 
     def stopped(on):
         if on:
             # Planarian stopped on purpose: hold the posture's Absent responses.
-            machine.succeed("systemctl mask --runtime planarian-failed@absent.target")
-            machine.succeed("systemctl stop planariad planarian-recovery")
+            guest("systemctl mask --runtime planarian-failed@absent.target")
+            guest("systemctl stop planariad planarian-recovery")
         else:
-            machine.succeed("systemctl start planarian-recovery planariad")
-            machine.wait_for_unit("planarian-ready.target")
-            machine.succeed("systemctl unmask --runtime planarian-failed@absent.target")
+            guest("systemctl start planarian-recovery planariad")
+            machine.wait_for_unit("planarian-ready.target")  # bounded: 900 s
+            guest("systemctl unmask --runtime planarian-failed@absent.target")
 
     def run(cond, i, limit=900):
         assert demo
         out = f"/tmp/mh/{cond}-{i}"
-        machine.succeed(f"rm -rf {out}; mkdir -p {out}")
+        guest(f"rm -rf {out}; mkdir -p {out}")
         busy = cond == "busy"
         if busy:
-            machine.succeed("systemd-run --unit=bench-crasher ${pkgs.runtimeShell} -c "
-                            "'while true; do ${pkgs.coreutils}/bin/sleep 30; ${pkgs.systemd}/bin/systemctl kill --signal=SIGSEGV bench-svc; done'")
-        _, log = machine.execute(
-            # Not no_display: it turns MangoHud's logging off with the HUD
-            # (no per-frame log in any run, bench run 41334477890).
-            # fps_only keeps the drawn HUD to one number in every condition.
+            guest("systemd-run --unit=bench-crasher ${pkgs.runtimeShell} -c "
+                  "'while true; do ${pkgs.coreutils}/bin/sleep 30; ${pkgs.systemd}/bin/systemctl kill --signal=SIGSEGV bench-svc; done'")
+        # `timeout -k`: the INT at the limit, then a KILL 30 s later, since the
+        # game under xvfb-run may ignore the INT; and the driver's own bound,
+        # a little past that, so a wedged guest fails the run (with the guest
+        # log) instead of waiting for the test's limit.
+        # Not no_display: it turns MangoHud's logging off with the HUD
+        # (no per-frame log in any run, bench run 41334477890).
+        # fps_only keeps the drawn HUD to one number in every condition.
+        launch = (
             f"MANGOHUD_CONFIG=fps_only,autostart_log=1,output_folder={out} "
-            f"timeout -s INT {limit} xvfb-run -a -s '-screen 0 320x240x24' mangohud --dlsym {game} "
+            f"timeout -k 30 -s INT {limit} xvfb-run -a -s '-screen 0 320x240x24' mangohud --dlsym {game} "
             f"-nosound -benchmark {demo.removesuffix('.dem')} +exec effects-low.cfg +vid_fullscreen 0 "
             f"+vid_width 320 +vid_height 240 2>&1 | tail -n 40")
+        try:
+            _, log = machine.execute(launch, timeout=limit + 180)
+        except Exception as e:
+            dump(f"the {cond} run {i}: {e}")
+            raise
         if busy:
             machine.execute("systemctl stop bench-crasher")
-        csv = machine.succeed(f"cat {out}/*.csv 2>/dev/null || true")
+        csv = guest(f"cat {out}/*.csv 2>/dev/null || true", 300)
         rows = [l.split(",") for l in csv.splitlines()]
         header = next((r for r in rows if "frametime" in r), None)
         times = []
@@ -208,7 +238,7 @@ pkgs.testers.runNixOSTest {
         engine = re.search(r"(\d+) frames ([\d.]+) seconds ([\d.]+) fps, one-second fps min/avg/max: ([\d.]+)", log)
         result = {"frames": len(times), "p99_ms": p99, "source": source,
                   "engine": engine.group(0) if engine else None, "tail": log.splitlines()[-12:],
-                  "mangohud_files": machine.succeed(f"ls -la {out}").splitlines()[1:]}
+                  "mangohud_files": guest(f"ls -la {out}").splitlines()[1:]}
         print(f"{cond}-{i}:", json.dumps(result, indent=1))
         return result
 
