@@ -3142,6 +3142,90 @@ fn the_residue_rules_second_looks_spend_their_own_budget_not_the_hold_budget() {
     assert!((1..=2).contains(&looks), "looks within their own 5 s of 3 s reads: {looks}");
 }
 
+/// A running unit whose second look took the last of the hold budget is still
+/// let off: the look is `up_now`, not `running_now` (which also needs budget
+/// left, as a lift does). With every command taking the whole 5 s, the look
+/// spends the budget and the unit is up: no hold and no alarm.
+#[test]
+fn a_unit_up_at_a_second_look_that_took_the_last_of_the_budget_is_not_held() {
+    let web = UnitId::service("gym-web");
+    let mut r = rig_with_probeless_tool();
+    r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Bound;
+    let (s, defs) = r.core.observe();
+    r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Active;
+    r.fake.w().command_cost = HOLD_WAIT;
+    r.core.hold_left = HOLD_WAIT;
+    r.core.network_holds(&s, &defs);
+    assert_eq!(r.calls("hold(service:gym-web)"), 0, "{:?}", r.core.notices);
+    assert!(
+        !r.core.notices.iter().any(|n| *n == crate::hold::alarm(&web)),
+        "an alarm for a unit that was up: {:?}",
+        r.core.notices
+    );
+    assert!(r.core.ledger().holds().is_empty());
+}
+
+/// A unit let off by the residue rule's second look is up for the next tick:
+/// a real stop outside Planarian in the tick after it is classified as one
+/// (`was_up`), not missed for a tick because the let-off stored the stale
+/// "stopped".
+#[test]
+fn a_real_stop_right_after_a_let_off_stop_is_still_classified() {
+    let web = UnitId::service("gym-web");
+    let mut r = Rig::new();
+    r.ticks(3);
+    // A false stop: stopped at the read, up at the second look.
+    r.fake.w().stop_out_of_band(&web);
+    r.fake.w().set_after_observe.insert(web.clone(), Observed::Active);
+    r.ticks(1);
+    assert!(r.core.ledger().overrides.is_empty(), "{:?}", r.core.notices);
+    // A real stop in the next tick is inferred as intended, as it always was.
+    r.fake.w().stop_out_of_band(&web);
+    r.ticks(1);
+    assert!(
+        r.core.ledger().overrides.iter().any(|o| o.unit == web),
+        "the real stop after a let-off one was not classified: {:?}",
+        r.core.notices
+    );
+}
+
+/// The second look is for a unit that went down this tick, not for every
+/// unit that is down: one stopped for many ticks costs no read (a process
+/// each, every tick, is the class the idle budget forbids).
+#[test]
+fn a_unit_that_stays_stopped_costs_no_second_look() {
+    let web = UnitId::service("gym-web");
+    let mut r = Rig::new();
+    r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Bound;
+    // Stopped, and not up at the last tick (nothing is known of it): the
+    // residue rule asks systemd nothing more about it, tick after tick.
+    for _ in 0..3 {
+        let (s, defs) = r.core.observe();
+        assert_eq!(s.status(&web, &defs), UnitStatus::Stopped);
+        r.fake.w().observe_single_calls = 0;
+        r.core.residue_left = RESIDUE_LOOK_WAIT;
+        r.core.residue(&s, &defs);
+        assert_eq!(r.fake.w().observe_single_calls, 0, "a stopped unit was asked about again");
+    }
+}
+
+/// A unit read Failed is never asked again by the residue rule: a kill is a
+/// different class (it is decided by NRestarts, the incident path), not a
+/// stale stop.
+#[test]
+fn the_residue_rule_does_not_look_again_at_a_failed_unit() {
+    let web = UnitId::service("gym-web");
+    let mut r = Rig::new();
+    r.ticks(3);
+    r.fake.w().signal(&web, 9);
+    let (s, defs) = r.core.observe();
+    r.fake.w().observe_single_calls = 0;
+    r.core.hold_left = HOLD_WAIT;
+    r.core.residue_left = RESIDUE_LOOK_WAIT;
+    r.core.residue(&s, &defs);
+    assert_eq!(r.fake.w().observe_single_calls, 0, "a Failed read was asked again");
+}
+
 /// The second look only lets off a unit read stopped or absent. A unit read
 /// Failed was killed or crashed: its hold and its alarm stand even if systemd
 /// has restarted it by the time the hold step asks again (D25: the alarm is
