@@ -96,9 +96,8 @@ wording is not an implementation of the planarian console or CLI.
 ## Source and regeneration
 
 `source/mark-raster.png` is the transparent master isolated from the selected
-concept using the built-in image-generation tool. The production vectors were
-traced from that silhouette with Potrace, and every reusable asset derives from
-those same paths. `source/prompts.md` records the image-generation prompts.
+concept. The production vectors were traced from that silhouette with Potrace,
+and every reusable asset derives from those same paths.
 
 `source/build_kit.py` rebuilds SVG assets using Pillow for input reading,
 FontTools for outlined lettering, and the Potrace shared library. It uses the
@@ -108,3 +107,8 @@ system Nimbus Sans Regular font; set its `FONT` path for another environment.
 `source/build_motion.cjs` rebuilds the organic animations and the exact lowercase
 identity overview. These tools are only needed for regeneration; the supplied
 assets are ready to use.
+
+## License
+
+The identity kit is reserved, not under the repository's MPL-2.0. See
+`LICENSE` in this directory.

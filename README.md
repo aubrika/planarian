@@ -197,4 +197,5 @@ nix build .#checks.x86_64-linux.vm-runtime   # NixOS VM test on real systemd (KV
 nix build .#checks.x86_64-linux.verus        # the Verus proofs (docs/verification.md)
 ```
 
-License: [MPL-2.0](LICENSE).
+License: [MPL-2.0](LICENSE), except the identity kit in `assets/identity/`,
+which is reserved ([its notice](assets/identity/LICENSE)).

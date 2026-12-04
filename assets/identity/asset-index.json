@@ -3,9 +3,14 @@
   "version": "1.2",
   "files": [
     {
+      "path": "LICENSE",
+      "bytes": 575,
+      "sha256": "0cc54c12faa959461624a9eeefd4c6045b170e2961dbe8128c43f18fd67dddb1"
+    },
+    {
       "path": "README.md",
-      "bytes": 6032,
-      "sha256": "4ecbf384d3b186d1ad7382e8f87af687c705218aa42ca74f50146eb2ed4fc51c"
+      "bytes": 6204,
+      "sha256": "b732b462ea3fb682da8d31bc527f5445ba90d4066012af36269a2f4274d3752d"
     },
     {
       "path": "animations/README.md",
@@ -79,8 +84,8 @@
     },
     {
       "path": "docs/guide.html",
-      "bytes": 108199,
-      "sha256": "839c2774c25255aa4c2fb2656a0336683f342074748e8a2de4800aa3d9027f2c"
+      "bytes": 108179,
+      "sha256": "3746d7c065879b3cefb15abbdf3e9bb54f0243c9cacaf658ccc158b2b6d6ac67"
     },
     {
       "path": "icons/dark/planarian-1024.png",
@@ -479,8 +484,8 @@
     },
     {
       "path": "source/make_guide.py",
-      "bytes": 9091,
-      "sha256": "a0051493c6ce74a7f397f23614761cf8a968f60a18352163b789be86314e590f"
+      "bytes": 9071,
+      "sha256": "a2a4dbd0051c86ac3de26d458b64b28c323c794c98a9db3bd1c5a3de3ba69d93"
     },
     {
       "path": "source/manifest.json",
@@ -496,11 +501,6 @@
       "path": "source/package.json",
       "bytes": 155,
       "sha256": "34bc65bd7ebab75fb78a7b9f2a0b5b613061945e9a5bbe94fbe93992eebef32d"
-    },
-    {
-      "path": "source/prompts.md",
-      "bytes": 4511,
-      "sha256": "c89eedaa13b7ad1f9b006aad09e15e09c5f6ba7f98659083e1910d60fe2d0a04"
     },
     {
       "path": "source/trace-data.json",
