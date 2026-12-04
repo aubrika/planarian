@@ -3375,7 +3375,11 @@ fn a_spent_hold_budget_defers_a_hold_without_journal_or_alarm() {
             r.fake.w().units.get_mut(&web).unwrap().observed = Observed::Active;
         }
         r.core.hold_left = Millis(0);
+        r.fake.w().observe_single_calls = 0;
         let applied = r.core.network_holds(&s, &defs);
+        // No budget: no second look at all (a hung read would cost the tick
+        // its whole timeout with the budget already spent), only the deferral.
+        assert_eq!(r.fake.w().observe_single_calls, 0, "{name}: a read with the budget spent");
         assert!(!applied, "{name}");
         assert_eq!(r.calls("hold(service:gym-web)"), 0, "{name}: a hold with no budget");
         assert_eq!(alarms(&r), 0, "{name}: an alarm with no budget: {:?}", r.core.notices);
