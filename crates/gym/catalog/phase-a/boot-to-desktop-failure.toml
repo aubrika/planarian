@@ -74,6 +74,9 @@ setup = [
 inject = { raw = "reboot" }
 after = [
   { raw = "wait", for = { journal = "Committed", transition = "Rollback" } },
+  # §10: the boot that admitted the candidate is not confirmed until the
+  # 10-minute checkpoint says so; the second reboot comes after that notice.
+  { raw = "wait", for = { notice = "was not confirmed" } },
   { raw = "reboot" },
 ]
 window = "30m"

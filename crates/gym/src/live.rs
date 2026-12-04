@@ -126,8 +126,10 @@ pub fn plan(entry: &T) -> Plan {
             changed_generation = true;
         }
         // The test VM boots its kernel directly, not through its boot menu,
-        // so a reboot always comes back to the system it was started with.
-        if s(st, "raw") == "reboot" && changed_generation {
+        // so a reboot always comes back to the system it was started with,
+        // unless the VM boots through a boot loader (PLANARIAN_GYM_BOOT_LOADER,
+        // set by the boot-loader variant in nix/tests/gym-vm.nix).
+        if s(st, "raw") == "reboot" && changed_generation && std::env::var_os("PLANARIAN_GYM_BOOT_LOADER").is_none() {
             p.steps.push("unsupported: booting a published generation (the test VM has no boot loader)".into());
             continue;
         }
@@ -502,10 +504,9 @@ fn effects(entries: &[Entry], since_unix: u64) -> Vec<Effect> {
         .collect()
 }
 
-fn journal_reached(cfg: &FileConfig, state: &str) -> bool {
+fn journal_reached(cfg: &FileConfig, state: &str, transition: Option<&str>) -> bool {
     let (l, _) = ledger(cfg);
-    l.live.values().any(|t| t.path.iter().any(|p| p == state))
-        || l.terminal.values().any(|t| t.path.iter().any(|p| p == state))
+    crate::check::journal_reached_in(&l, state, transition)
 }
 
 /// Wait for a healthy baseline: the daemon answers, every expected unit is
@@ -863,7 +864,7 @@ fn step(entry: &T, i: usize, watched: Option<&str>) {
         return;
     } else if let Some(state) = watched {
         let until = Instant::now() + Duration::from_secs(3600);
-        while !journal_reached(&cfg, state) && Instant::now() < until {
+        while !journal_reached(&cfg, state, None) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(100));
         }
     } else if p.steps.get(i).map(String::as_str) == Some("armed") {
@@ -1178,9 +1179,27 @@ fn run_step(cfg: &FileConfig, st: &T, actor: &str) -> Result<(), String> {
         "wait" => match st.get("for") {
             Some(T::Table(t)) if t.contains_key("journal") => {
                 let state = t["journal"].as_str().unwrap_or("");
+                // `transition` narrows it to a transaction of that kind: an
+                // earlier Committed of another transition does not satisfy it.
+                let transition = t.get("transition").and_then(T::as_str);
                 let until = Instant::now() + Duration::from_secs(1800);
-                while !journal_reached(cfg, state) && Instant::now() < until {
+                while !journal_reached(cfg, state, transition) && Instant::now() < until {
                     std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+            // `for = { notice = "text" }`: until this boot's daemon journal says it
+            // (the 10-minute boot confirmation, say), bounded.
+            Some(T::Table(t)) if t.contains_key("notice") => {
+                let want = t["notice"].as_str().unwrap_or("");
+                if want.is_empty() || want.contains('\'') {
+                    return Err(format!("wait for a notice: {want:?}"));
+                }
+                let until = Instant::now() + Duration::from_secs(1800);
+                while !sh(&format!("journalctl -b -u planariad -o cat --no-pager | grep -qF -- '{want}'")) {
+                    if Instant::now() >= until {
+                        return Err(format!("no notice \"{want}\" within 30 minutes"));
+                    }
+                    std::thread::sleep(Duration::from_secs(5));
                 }
             }
             Some(v) => {

@@ -331,3 +331,110 @@ fn the_conformance_matrix_covers_unbind_and_cancel() {
         }
     }
 }
+
+/// `wait for = { journal, transition }` means that transition's transaction
+/// (the second reboot of desktop-boot-fails-rollback came before the
+/// Rollback because an earlier ApplyChange's Committed satisfied it).
+#[test]
+fn a_journal_wait_with_a_transition_is_that_transitions() {
+    use crate::check::journal_reached_in;
+    use planarian_txn::ledger::{Ledger, TerminalTxn};
+    let mut l = Ledger::default();
+    l.terminal.insert(
+        TxnId(1),
+        TerminalTxn {
+            state: TxnState::Committed,
+            epoch: 1,
+            owner: OwnerId::Daemon { pid: 1, boot_id: Hash::from_hex(&"0".repeat(64)).unwrap() },
+            path: vec!["Prepared".into(), "Committed".into()],
+            transition: Transition::ApplyChange {
+                change: ChangeId("gym:kernel-param".into()),
+                args: Default::default(),
+            },
+            why: String::new(),
+            withdrawn_for: None,
+            prepared_again_from: None,
+        },
+    );
+    assert!(journal_reached_in(&l, "Committed", None));
+    assert!(journal_reached_in(&l, "Committed", Some("ApplyChange")));
+    assert!(
+        !journal_reached_in(&l, "Committed", Some("Rollback")),
+        "another transition's Committed satisfied the wait"
+    );
+    assert!(!journal_reached_in(&l, "Reverting", Some("ApplyChange")));
+}
+
+/// NotBootConfirmed is the "was not confirmed" notice of the entry's
+/// candidate generation, not another's and not none.
+#[test]
+fn not_boot_confirmed_names_the_candidate_generation() {
+    let post: T = toml::from_str(r#"reports = ["NotBootConfirmed"]"#).unwrap();
+    let mut e = Evidence { candidate: Some(GenerationId(2)), ..Default::default() };
+    e.notices =
+        vec!["generation 2 was not confirmed: canonical probes were failing at the 10-minute checkpoint".into()];
+    assert!(judge(&e, &post).failures.is_empty(), "{:?}", judge(&e, &post));
+    assert!(judge(&e, &post).unchecked.is_empty(), "the report is checked, not left unchecked");
+    e.notices =
+        vec!["generation 12 was not confirmed: canonical probes were failing at the 10-minute checkpoint".into()];
+    fails(&e, &post, "NotBootConfirmed");
+    e.notices =
+        vec!["generation 3 was not confirmed: canonical probes were failing at the 10-minute checkpoint".into()];
+    fails(&e, &post, "NotBootConfirmed");
+    e.notices.clear();
+    fails(&e, &post, "NotBootConfirmed");
+    e.notices = vec!["generation 2 was not confirmed: x".into()];
+    e.candidate = None;
+    fails(&e, &post, "NotBootConfirmed");
+}
+
+/// The live arm of `journal_reached_in` (a transaction still in flight, which
+/// is what a wait sees while the rollback runs): the matching kind in a reached
+/// state passes; another kind, or a state its path has not reached, does not.
+#[test]
+fn a_live_transaction_satisfies_a_wait_only_for_its_kind_and_states() {
+    use crate::check::journal_reached_in;
+    use planarian_txn::ledger::{Ledger, LiveTxn};
+    let (e, _) = passing("revert-fails");
+    let prepared = entries(&mut e.clone())
+        .iter()
+        .find_map(|x| match &x.record {
+            Record::Prepared(t) => Some((**t).clone()),
+            _ => None,
+        })
+        .expect("a Prepared transaction");
+    let mut t = prepared;
+    t.transition = Transition::Rollback;
+    let mut l = Ledger::default();
+    l.live.entries.push((
+        TxnId(7),
+        LiveTxn {
+            txn: t,
+            ops: vec![],
+            path: vec!["Prepared".into(), "Activating".into()],
+            why: String::new(),
+            boot_only: false,
+        },
+    ));
+    assert!(journal_reached_in(&l, "Activating", Some("Rollback")));
+    assert!(journal_reached_in(&l, "Activating", None));
+    assert!(!journal_reached_in(&l, "Activating", Some("ApplyChange")), "another kind satisfied the wait");
+    assert!(!journal_reached_in(&l, "Committed", Some("Rollback")), "a state the path has not reached satisfied it");
+}
+
+/// NotBootConfirmed needs the notice's wording and the generation's whole
+/// number: "generation 2 booted" is not it, and candidate 1 is not "generation 12".
+#[test]
+fn not_boot_confirmed_needs_the_wording_and_the_whole_number() {
+    let post: T = toml::from_str(r#"reports = ["NotBootConfirmed"]"#).unwrap();
+    let mut e = Evidence { candidate: Some(GenerationId(2)), ..Default::default() };
+    e.notices = vec!["generation 2 booted".into()];
+    fails(&e, &post, "NotBootConfirmed");
+    e.candidate = Some(GenerationId(1));
+    e.notices =
+        vec!["generation 12 was not confirmed: canonical probes were failing at the 10-minute checkpoint".into()];
+    fails(&e, &post, "NotBootConfirmed");
+    e.notices =
+        vec!["generation 1 was not confirmed: canonical probes were failing at the 10-minute checkpoint".into()];
+    assert!(judge(&e, &post).failures.is_empty());
+}
