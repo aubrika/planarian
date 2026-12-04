@@ -122,6 +122,13 @@
         # The demo VM (`nix run .#vm-text`) builds.
         demo-vm = self.nixosConfigurations."planarian-vm-text-${pkgs.stdenv.hostPlatform.system}".config.system.build.vm;
         # The dependency rule (SPEC §5, §17).
+        # The bench's pure parts (the game-run parse, the exact test, the round
+        # budget, the idle CPU figure), checked offline.
+        bench-lib = pkgs.runCommand "planarian-bench-lib" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+          cp ${./nix/tests/bench_lib.py} bench_lib.py
+          cp ${./nix/tests/bench_lib_test.py} bench_lib_test.py
+          python3 bench_lib_test.py | tee $out
+        '';
         boundaries = pkgs.runCommand "planarian-boundaries" { } ''
           ${pkgs.bash}/bin/bash ${./nix/tests/boundaries.sh} ${./.} > $out
         '';

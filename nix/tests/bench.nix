@@ -6,8 +6,10 @@
 #          from systemd's cgroup accounting (CPUUsageNSec, % of one core),
 #          resident memory of every process in them, and wakeups per second
 #          (context switches of every thread in them), in three windows of 100
-#          s after the settle; the CPU figure is the median of the three, and
-#          all three windows' CPU, wakeups and resident are in the report.
+#          s after the settle; the CPU figure (and the budget) is the mean of
+#          the three, which is the total over 300 s as before, with the three
+#          windows and their median beside it; the windows' wakeups and
+#          resident are in the report too.
 #          Targets: CPU < 0.5%, resident < 50 MB; wakeups and the cgroups'
 #          own memory (MemoryCurrent, page cache included) reported. The
 #          stopped condition's median p99 (below) is reported next to the CPU,
@@ -59,7 +61,14 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
-    import base64, itertools, json, random, re, statistics, time
+    import base64, importlib.util, json, random, statistics, time
+
+    # The pure parts (the game-run parse, the exact test, the round budget, the
+    # idle CPU figure), checked offline by the flake check `bench-lib`.
+    spec = importlib.util.spec_from_file_location("bench_lib", "${./bench_lib.py}")
+    lib = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lib)
+    TEST_START = time.monotonic()
 
     machine.wait_for_unit("planarian-ready.target")
     machine.wait_for_unit("bench-svc.service")
@@ -156,7 +165,9 @@ pkgs.testers.runNixOSTest {
                  for k in range(1, WINDOWS + 1)]
         rss = [sum(v[1] for v in samples[k].values()) / 1024 for k in range(1, WINDOWS + 1)]
         mem = [sum(v[3] for v in samples[k].values()) / 2**20 for k in range(1, WINDOWS + 1)]
-        report["idle"] = {"cpu_percent_of_one_core": round(statistics.median(cpus), 3),
+        cpu_mean, cpu_median = lib.idle_cpu(cpus)
+        report["idle"] = {"cpu_percent_of_one_core": round(cpu_mean, 3),
+                          "cpu_percent_median": round(cpu_median, 3),
                           "cpu_percent_windows": [round(c, 3) for c in cpus],
                           "resident_mb": round(statistics.median(rss), 1),
                           "resident_mb_windows": [round(r, 1) for r in rss],
@@ -164,7 +175,7 @@ pkgs.testers.runNixOSTest {
                           "wakeups_per_second": round(statistics.median(wakes), 2),
                           "wakeups_per_second_windows": [round(w, 2) for w in wakes],
                           "window_s": WINDOW, "windows": WINDOWS, "units": sorted(samples[-1]),
-                          "source": "cgroup accounting (CPUUsageNSec), every process in the units' cgroups; the median of the windows",
+                          "source": "cgroup accounting (CPUUsageNSec), every process in the units' cgroups; the CPU figure is the mean of the windows (total over 300 s), their median beside it",
                           "targets": {"cpu_percent_of_one_core": 0.5, "resident_mb": 50}}
         print(json.dumps(report["idle"]))
 
@@ -219,42 +230,15 @@ pkgs.testers.runNixOSTest {
         if busy:
             machine.execute("systemctl stop bench-crasher")
         csv = guest(f"cat {out}/*.csv 2>/dev/null || true", 300)
-        rows = [l.split(",") for l in csv.splitlines()]
-        header = next((r for r in rows if "frametime" in r), None)
-        times = []
-        if header:
-            k = header.index("frametime")
-            for r in rows[rows.index(header) + 1:]:
-                try:
-                    times.append(float(r[k]))
-                except (ValueError, IndexError):
-                    pass
-        times.sort()
-        # R13: the p99 of the per-frame times, from MangoHud's log only. The
-        # engine's one-second minimum is not a p99, so a run without the log
-        # has none (and the comparison needs five a side).
-        p99 = times[int(len(times) * 0.99) - 1] if len(times) >= 100 else None
-        source = "mangohud per-frame log"
-        engine = re.search(r"(\d+) frames ([\d.]+) seconds ([\d.]+) fps, one-second fps min/avg/max: ([\d.]+)", log)
-        result = {"frames": len(times), "p99_ms": p99, "source": source,
-                  "engine": engine.group(0) if engine else None, "tail": log.splitlines()[-12:],
-                  "mangohud_files": guest(f"ls -la {out}").splitlines()[1:]}
+        # R13: the p99 of the per-frame times, from MangoHud's log only, and
+        # only of a run that finished (the game's completion line is in its
+        # output): a run `timeout` cut off has none, and the comparison needs
+        # every round's run on each side.
+        result = lib.parse_run(csv, log)
+        result.update({"source": "mangohud per-frame log", "tail": log.splitlines()[-12:],
+                       "mangohud_files": guest(f"ls -la {out}").splitlines()[1:]})
         print(f"{cond}-{i}:", json.dumps(result, indent=1))
         return result
-
-    def mann_whitney_p(a, b):
-        # Exact two-sided p of the U statistic, by enumerating every split.
-        pooled = a + b
-        def u(x, y):
-            return sum(1.0 if i > j else 0.5 if i == j else 0.0 for i in x for j in y)
-        observed = abs(u(a, b) - len(a) * len(b) / 2)
-        n, hits = 0, 0
-        for idx in itertools.combinations(range(len(pooled)), len(a)):
-            xa = [pooled[i] for i in idx]
-            xb = [pooled[i] for i in range(len(pooled)) if i not in idx]
-            n += 1
-            hits += abs(u(xa, xb) - len(a) * len(b) / 2) >= observed - 1e-9
-        return hits / n
 
     print(json.dumps(report["game"], indent=1))
     if demo:
@@ -269,17 +253,20 @@ pkgs.testers.runNixOSTest {
             # fixed seed that is printed, so that a drift of the runner over
             # a round (thermal, a noisy neighbour) does not always fall on the
             # same condition, and a run can be reproduced.
-            SEED, ROUNDS, MIN_ROUNDS, BUDGET_S = 20261204, 8, 5, 19000
+            SEED, ROUNDS, MIN_ROUNDS, BUDGET_S = 20261204, 8, 5, 19000  # budget: seconds from the test's start
             rng = random.Random(SEED)
-            print(f"game: seed {SEED}, up to {ROUNDS} rounds (at least {MIN_ROUNDS}), start budget {BUDGET_S} s")
+            print(f"game: seed {SEED}, up to {ROUNDS} rounds (at least {MIN_ROUNDS}), round-start budget {BUDGET_S} s from the test's start")
             report["game"].update({"seed": SEED, "rounds_planned": ROUNDS, "order": []})
-            began, last_round_s = time.monotonic(), 0.0
+            worst_round_s = 0.0
             for i in range(ROUNDS):
-                # A round starts only if it fits in the time budget (a slow
-                # runner gets fewer rounds, never fewer than MIN_ROUNDS).
-                elapsed = time.monotonic() - began
-                if i >= MIN_ROUNDS and elapsed + 1.15 * last_round_s > BUDGET_S:
-                    report["game"]["note"] = f"stopped after {i} rounds: the time budget ({BUDGET_S} s; {elapsed:.0f} s used)"
+                # A round starts only if it fits in the time budget, counted
+                # from the start of the test, with the worst round seen so far
+                # and a margin (a slow runner gets fewer rounds, never fewer
+                # than MIN_ROUNDS).
+                elapsed = time.monotonic() - TEST_START
+                if not lib.round_may_start(i, MIN_ROUNDS, elapsed, worst_round_s, BUDGET_S):
+                    report["game"]["note"] = (f"stopped after {i} rounds: the time budget ({BUDGET_S} s from the "
+                                              f"test's start; {elapsed:.0f} s used, worst round {worst_round_s:.0f} s)")
                     print(report["game"]["note"])
                     break
                 round_began = time.monotonic()
@@ -292,7 +279,7 @@ pkgs.testers.runNixOSTest {
                     runs[cond].append(run(cond, i))
                     if cond == "stopped":
                         stopped(False)
-                last_round_s = time.monotonic() - round_began
+                worst_round_s = max(worst_round_s, time.monotonic() - round_began)
                 # A first round without one frame-time sample will not get
                 # better: stop, and say so, instead of spending hours.
                 if i == 0 and all(runs[c][0]["p99_ms"] is None for c in runs):
@@ -306,7 +293,7 @@ pkgs.testers.runNixOSTest {
                 # Every round's run of both conditions has a p99 (a missing one
                 # leaves the sides unequal and the comparison is not made).
                 if len(p99[c]) == report["game"]["rounds_done"] and len(p99["stopped"]) == report["game"]["rounds_done"]:
-                    report["game"][f"p_{c}_vs_stopped"] = mann_whitney_p(p99[c], p99["stopped"])
+                    report["game"][f"p_{c}_vs_stopped"] = lib.mann_whitney_p(p99[c], p99["stopped"])
             # Next to the idle CPU, so a slow runner shows at a glance.
             report["idle"]["stopped_p99_ms_median"] = report["game"]["p99_ms_median"]["stopped"]
             print(json.dumps(report["game"], indent=1))
@@ -319,10 +306,10 @@ pkgs.testers.runNixOSTest {
 
     # The figures together: the stopped baseline's p99 beside the idle CPU shows a slow runner.
     idle = report["idle"]
-    print(f"SUMMARY idle CPU {idle['cpu_percent_of_one_core']}% of a core (windows {idle['cpu_percent_windows']}), "
+    print(f"SUMMARY idle CPU (mean of the windows) {idle['cpu_percent_of_one_core']}% of a core (windows {idle['cpu_percent_windows']}), "
           f"wakeups {idle['wakeups_per_second']}/s (windows {idle['wakeups_per_second_windows']}), "
           f"resident {idle['resident_mb']} MB (windows {idle['resident_mb_windows']}), "
-          f"stopped p99 median {idle.get('stopped_p99_ms_median')} ms")
+          f"median {idle['cpu_percent_median']}%, stopped p99 median {idle.get('stopped_p99_ms_median')} ms")
     # The budget (a ratchet: failing it fails this test).
     assert idle["cpu_percent_of_one_core"] < 0.5, f"idle CPU {idle['cpu_percent_of_one_core']}% of a core"
     assert idle["resident_mb"] < 50, f"resident {idle['resident_mb']} MB"
