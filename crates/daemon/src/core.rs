@@ -1515,15 +1515,25 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
         started
     }
 
-    /// `up_now` for the residue rule: the same read, charged to its own
+    /// The residue rule's second look: the same read, charged to its own
     /// budget (`RESIDUE_LOOK_WAIT`) and not the hold budget, and not made at
     /// all once that is spent (the unit then takes the path it took before).
+    /// True when the unit has changed since the tick read it stopped: up,
+    /// starting, or Failed (it ran again and ended, or waits out its restart
+    /// delay). A stop inferred from the tick's read is then stale, and a
+    /// crash is never taken for the operator's intent (it would be recorded
+    /// as an override and left unrepaired): the unit is read afresh next
+    /// tick, and a network tool is held by `network_holds` now. Only a stop
+    /// still standing, or an unreadable answer, takes the old path.
     fn look_again(&mut self, u: &UnitId) -> bool {
         if self.residue_left.0 == 0 {
             return false;
         }
         let t0 = self.b.clock().boot_now();
-        let up = matches!(self.b.units().observe(u), Ok(Observed::Active | Observed::Transitioning { .. }));
+        let up = matches!(
+            self.b.units().observe(u),
+            Ok(Observed::Active | Observed::Transitioning { .. } | Observed::Failed(_))
+        );
         let took = self.b.clock().boot_now().0.saturating_sub(t0.0);
         self.residue_left = Millis(self.residue_left.0.saturating_sub(took));
         up

@@ -3121,6 +3121,30 @@ fn a_network_tool_up_again_after_the_tick_read_it_is_not_held_by_the_residue_rul
             r.core.notices
         );
     }
+    // Crashed since the tick read it (Failed at the second look, as systemd's
+    // `activating`/`auto-restart` reads): a network tool is still held (by
+    // network_holds, which looks again for itself and takes Failed as down),
+    // and no stop is inferred for it.
+    let mut r = rig_with_network_tool(true, true);
+    r.ticks(3);
+    r.fake.w().stop_out_of_band(&web);
+    r.fake.w().set_after_observe.insert(web.clone(), Observed::Failed(Reason::ExitCode(9)));
+    r.ticks(1);
+    assert_eq!(r.calls("hold(service:gym-web)"), 1, "a crashed network tool went unheld: {:?}", r.core.notices);
+    assert!(r.core.ledger().overrides.is_empty(), "a crash taken for an operator stop");
+    // A unit that is no network tool, the same: its crash is not an override
+    // (the operator's intent); it stays Failed for the incident manager.
+    let mut r = rig_with_tool(false, true, false);
+    r.ticks(3);
+    r.fake.w().stop_out_of_band(&web);
+    r.fake.w().set_after_observe.insert(web.clone(), Observed::Failed(Reason::ExitCode(9)));
+    r.ticks(1);
+    assert!(
+        r.core.ledger().overrides.is_empty(),
+        "a crash taken for an operator stop: {:?}",
+        r.core.ledger().overrides
+    );
+    assert_eq!(r.status("service:gym-web"), UnitStatus::Failed(Reason::ExitCode(9)));
     let mut r = rig_with_network_tool(true, true);
     r.ticks(3);
     r.fake.w().stop_out_of_band(&web);

@@ -201,13 +201,15 @@ pub fn observed_from(props: &BTreeMap<String, String>, now: Timestamp) -> Observ
         "active" => Observed::Active,
         "failed" => Observed::Failed(Reason::ExitCode(get("ExecMainStatus").parse().unwrap_or(1))),
         // A unit that ended and waits out its `RestartSec` is `activating`
-        // with `SubState=auto-restart`: it is down, and it ended (the exit
-        // that sent it there is in `ExecMainStatus`), not starting. Read as
+        // with `SubState=auto-restart` (or `auto-restart-queued`, after the
+        // timer fired while its restart job waits behind others; systemd's
+        // service.c maps both to `activating`): it is down, and it ended (the
+        // exit that sent it there is in `ExecMainStatus`), not starting. Read as
         // Failed, it is held and repaired as a failed unit is (the incident
         // manager defers to systemd within its restart policy, §13); read as
         // Transitioning it would pass for a start (D29's second look) and a
         // crashed network tool would go unheld for its whole restart delay.
-        "activating" if get("SubState") == "auto-restart" => {
+        "activating" if matches!(get("SubState"), "auto-restart" | "auto-restart-queued") => {
             Observed::Failed(Reason::ExitCode(get("ExecMainStatus").parse().unwrap_or(1)))
         }
         "inactive" | "dead" => Observed::Bound,
@@ -588,6 +590,93 @@ mod tests {
         }
     }
 
+    /// The mapping of every (ActiveState, SubState) pair a service can show
+    /// (systemd's service.c state table, HAND-WRITTEN from it, not captured:
+    /// the names are in 255's libsystemd-core, the pairing is from the source
+    /// as remembered, and the VM's systemd is the one to prove it) against an
+    /// independent table of what each must be read as: Failed for a unit that
+    /// is down and waiting to restart, Transitioning only for one really
+    /// starting, stopping, reloading or cleaning. Whatever `ExecMainStatus`
+    /// and other properties come with it, and for any other ActiveState the
+    /// answer is Unknown, never a guess.
+    mod mapping_props {
+        use super::super::{observed_from, parse_show};
+        use planarian_schema::{Observed, Reason, Timestamp};
+        use proptest::prelude::*;
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Class {
+            Active,
+            Failed,
+            Bound,
+            Transitioning,
+        }
+        const TABLE: &[(&str, &str, Class)] = &[
+            ("active", "running", Class::Active),
+            ("active", "exited", Class::Active),
+            ("reloading", "reload", Class::Transitioning),
+            ("reloading", "reload-signal", Class::Transitioning),
+            ("reloading", "reload-notify", Class::Transitioning),
+            ("activating", "condition", Class::Transitioning),
+            ("activating", "start-pre", Class::Transitioning),
+            ("activating", "start", Class::Transitioning),
+            ("activating", "start-post", Class::Transitioning),
+            ("deactivating", "stop", Class::Transitioning),
+            ("deactivating", "stop-watchdog", Class::Transitioning),
+            ("deactivating", "stop-sigterm", Class::Transitioning),
+            ("deactivating", "stop-sigkill", Class::Transitioning),
+            ("deactivating", "stop-post", Class::Transitioning),
+            ("deactivating", "final-watchdog", Class::Transitioning),
+            ("deactivating", "final-sigterm", Class::Transitioning),
+            ("deactivating", "final-sigkill", Class::Transitioning),
+            ("failed", "failed", Class::Failed),
+            ("inactive", "dead", Class::Bound),
+            ("inactive", "dead-before-auto-restart", Class::Bound),
+            ("failed", "failed-before-auto-restart", Class::Failed),
+            ("inactive", "dead-resources-pinned", Class::Bound),
+            ("activating", "auto-restart", Class::Failed),
+            ("activating", "auto-restart-queued", Class::Failed),
+            ("maintenance", "cleaning", Class::Transitioning),
+        ];
+
+        proptest! {
+            #![proptest_config(ProptestConfig { cases: 300, failure_persistence: None, ..ProptestConfig::default() })]
+
+            #[test]
+            fn every_service_state_pair_reads_as_the_table_says(
+                row in 0..TABLE.len(),
+                status in prop::option::of(0u32..256),
+            ) {
+                let (active, sub, class) = TABLE[row];
+                let st = status.map(|n| format!("ExecMainStatus={n}\n")).unwrap_or_default();
+                let got = observed_from(
+                    &parse_show(&format!("LoadState=loaded\nActiveState={active}\nSubState={sub}\n{st}")),
+                    Timestamp(0),
+                );
+                let ok = match (class, &got) {
+                    (Class::Active, Observed::Active) | (Class::Bound, Observed::Bound) => true,
+                    (Class::Failed, Observed::Failed(Reason::ExitCode(n))) => *n == status.unwrap_or(1) as i32,
+                    (Class::Transitioning, Observed::Transitioning { .. }) => true,
+                    _ => false,
+                };
+                prop_assert!(ok, "{active}/{sub}: want {class:?}, got {got:?}");
+            }
+
+            #[test]
+            fn an_unknown_active_state_is_unknown_whatever_the_substate(
+                active in "[a-z]{3,10}",
+                sub in "[a-z-]{0,20}",
+            ) {
+                prop_assume!(!TABLE.iter().any(|r| r.0 == active));
+                let got = observed_from(
+                    &parse_show(&format!("LoadState=loaded\nActiveState={active}\nSubState={sub}\n")),
+                    Timestamp(0),
+                );
+                prop_assert!(matches!(got, Observed::Unknown { .. }), "{active}/{sub}: {got:?}");
+            }
+        }
+    }
+
     /// A multi-unit `systemctl show` (three units, a blank line between),
     /// HAND-WRITTEN from systemd's documented output, not captured: the
     /// format itself is proven against the real command by vm-netsec
@@ -782,6 +871,11 @@ ExecMainStatus=0
             o("LoadState=loaded\nActiveState=activating\nSubState=auto-restart\n"),
             Observed::Failed(Reason::ExitCode(1)),
             "no ExecMainStatus: the same default as a failed unit's"
+        );
+        assert_eq!(
+            o("LoadState=loaded\nActiveState=activating\nSubState=auto-restart-queued\nExecMainStatus=7\n"),
+            Observed::Failed(Reason::ExitCode(7)),
+            "the restart job queued behind others: still down"
         );
         for sub in ["start", "start-pre", "start-post"] {
             assert!(
