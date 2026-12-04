@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -295,7 +296,12 @@ fn sh(cmd: &str) -> bool {
 fn sh_bounded(cmd: &str, what: &str) -> Result<(), String> {
     match Command::new("sh").arg("-c").arg(cmd).status() {
         Ok(s) if s.success() => Ok(()),
-        Ok(s) if matches!(s.code(), Some(124 | 137)) => Err(format!("{what}: timed out (a stalled user bus?): {cmd}")),
+        // 124: `timeout` ended it; 137: a shell reports the KILL that followed; and a
+        // plain signal 9, which is what GNU timeout leaves when the shell exec'd
+        // it and it had to KILL the child (it re-raises the signal on itself).
+        Ok(s) if matches!(s.code(), Some(124 | 137)) || s.signal() == Some(9) => {
+            Err(format!("{what}: timed out (a stalled user bus?): {cmd}"))
+        }
         Ok(s) => Err(format!("{what}: {s}: {cmd}")),
         Err(e) => Err(format!("{what}: {e}")),
     }
@@ -1915,6 +1921,16 @@ mod tests {
         // The TERM ignored: `timeout` kills it, and the status is 137.
         let e = sh_bounded("timeout --kill-after=1 1 sh -c \"trap '' TERM; sleep 5\"", "kill_unit").unwrap_err();
         assert!(e.contains("kill_unit") && e.contains("timed out"), "{e}");
+        // The same with the shell exec'ing `timeout` (as `sh -c` does for a last
+        // command, which is the case under the nix build's shell): GNU timeout
+        // re-raises SIGKILL on itself, so there is no exit code, only a signal.
+        let e = sh_bounded("exec timeout --kill-after=1 1 sh -c \"trap '' TERM; sleep 5\"", "kill_unit").unwrap_err();
+        assert!(e.contains("kill_unit") && e.contains("timed out"), "{e}");
+        // The exit codes themselves (a shell that ran `timeout` as a child reports 137).
+        for code in [124, 137] {
+            let e = sh_bounded(&format!("exit {code}"), "kill_unit").unwrap_err();
+            assert!(e.contains("timed out"), "exit {code}: {e}");
+        }
         let e = sh_bounded("exit 1", "kill_unit").unwrap_err();
         assert!(e.contains("kill_unit") && !e.contains("timed out"), "{e}");
         assert!(sh_bounded("true", "kill_unit").is_ok());
