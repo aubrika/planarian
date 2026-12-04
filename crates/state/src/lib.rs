@@ -294,7 +294,9 @@ impl Assembler {
         let unknown = |e: planarian_schema::Outcome| Observed::Unknown { since, reason: format!("backend: {e:?}") };
         if !system.is_empty() {
             let ids: Vec<UnitId> = system.into_iter().cloned().collect();
-            let answers = b.units().observe_many(&ids);
+            // A/B experiment only (not for merge): each unit alone, as before the batch.
+            let answers: Vec<(Result<Observed, planarian_schema::Outcome>, Option<planarian_schema::Ending>)> =
+                ids.iter().map(|u| (b.units().observe(u), None)).collect();
             // The command itself failed (every unit's answer is `Failed`; a
             // name the output does not account for is `Unknown` for that name
             // alone): one bad unit or a timeout must not blind the whole
