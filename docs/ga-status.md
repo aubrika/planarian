@@ -1,16 +1,18 @@
 # Phase A gate (GA) status
 
 Where Planarian stands against the Phase A exit gate (SPEC §4), with the
-evidence for each criterion and how to reproduce it. Updated 2026-11-09,
-from one commit and two runs on it: **`577edb3`** (main after #96, the
-freeze commit), the whole VM catalog, "VM tests" run **42554727307**
-(dispatched `catalog: true`, no ids; 129 of 129 jobs succeeded), and CI run
-**42554606293** (`rust`, `nix`, `kani`: all succeeded).
+evidence for each criterion and how to reproduce it. Updated 2026-12-05,
+from one commit and two runs on it: **`10d4da4`** (main after #121), the
+whole VM catalog, "VM tests" run **47515463066** (dispatched, no ids; 129 of
+129 jobs succeeded), and CI run **47515454198** (`rust`, `nix`, `kani`: all
+succeeded). The benchmark runs it cites are named where they appear; none is
+a run on `10d4da4` itself (the benchmark is not part of the catalog run), and
+the table in criterion 4 says which heads share `10d4da4`'s product code.
 
-What this refresh covers: rule 19(f), the catalog and proof figures, and the
-bypass-register counts. The rows for (a)–(e) and the criteria this file did
-not re-measure (marked) are as of the 2026-11-01 version and are the
-coordinator's to update.
+What this refresh covers: rule 19(f), the catalog and proof figures, the
+bypass-register counts and the benchmark runs since the 2026-11-09 version.
+The rows for (b)–(e) and the criteria this file did not re-measure (marked)
+are as of the 2026-11-01 version and are the coordinator's to update.
 
 ## Summary
 
@@ -19,44 +21,58 @@ the epic's gate checklist (issue #7) is ticked. Where rule 19 stands:
 
 | Step | State |
 | --- | --- |
-| (a) Reconcile the close-out review | Done (as of 2026-11-01): `docs/review-reconciliation.md` |
+| (a) Reconcile the close-out review | Done: `docs/review-reconciliation.md`, reconciled again at main `eb69bd8` (#117; no row open) |
 | (b) B-20 (I24) | Closed (`8231a07`; as of 2026-11-01) |
 | (c) Documentation sweep | Done (as of 2026-11-01) |
 | (d) §28's required changes | As of 2026-11-01 (not refreshed here): done in PR #6 except what issue #7 lists |
 | (e) §15 harness contract, §17a accounting checks | Done (as of 2026-11-01; the strict runs of 2026-11-09 below enforce it): runners nonzero on ERROR/FAIL/PARTIAL and on an UNSUPPORTED must-pass or acceptance entry without a `docs/deviations.md` waiver; CI strict; the accounting checked |
-| (f) One whole VM catalog run, this file from it | **Done on `577edb3`: run 42554727307, 129 of 129 jobs succeeded** (below) |
+| (f) One whole VM catalog run, this file from it | **Done on `10d4da4`: run 47515463066, 129 of 129 jobs succeeded** (below) |
 
-The bypass register (`docs/bypasses.md`, `planarian-gym verification`) at
-`577edb3` has no open High row; open Medium: B-4, B-8, B-9, B-10, B-18,
+The bypass register (`docs/bypasses.md`) at `10d4da4` has no open High row; open Medium: B-4, B-8, B-9, B-10, B-18,
 B-19, B-22, B-23, B-26 (nine); open Low: B-28, B-29, B-30 (three). B-23 is
 partly closed by #96: raw units shipped through `systemd.packages` are
 classified at build time; its still-open parts, which fail open, are listed
 in the row.
 
-| Criterion (SPEC §4, Q8) | Status at `577edb3` |
+| Criterion (SPEC §4, Q8) | Status at `10d4da4` |
 | --- | --- |
-| 1. The demonstration | Fake harness: CI's `demo.sh --harness fake` step succeeded. VMs: the four `ga-demo` jobs of run 42554727307 succeeded (`svc-killed`, `svc-misconfig-listen-address`, `crash-activating-bad`, `crash-daemon-restart-reconciles`) |
-| 2. ≥ 60% of the catalog cleared deterministically | Fake harness: **140 of 140 PASS (100%)**, of which the metrics block counts 139 as runnable, all fully checked (CI run 42554606293, `planarian-gym run --strict`; the one entry the metrics leave out is `fake-assumptions-conformance`, which runs the conformance suite and has no simulation). VMs: **all 101 `catalog` jobs of run 42554727307 succeeded**; a job fails on ERROR, FAIL, PARTIAL, or an UNSUPPORTED without a waiver, so none of the 101 did. The per-entry verdict files are not read here: the two waived UNSUPPORTED entries of 2026-11-01 (below) are expected to be UNSUPPORTED still |
+| 1. The demonstration | Fake harness: CI's `demo.sh --harness fake` step succeeded (run 47515454198, `rust`). VMs: the four `ga-demo` jobs of run 47515463066 succeeded (`svc-killed`, `svc-misconfig-listen-address`, `crash-activating-bad`, `crash-daemon-restart-reconciles`) |
+| 2. ≥ 60% of the catalog cleared deterministically | Fake harness: **140 of 140 PASS (100%)**, of which the metrics block counts 139 as runnable, all fully checked (CI run 47515454198, `planarian-gym run --strict`; the one entry the metrics leave out is `fake-assumptions-conformance`, which runs the conformance suite and has no simulation). VMs: **all 101 `catalog` jobs of run 47515463066 succeeded**, `policy-daemon-session-drop-rebind` among them (job 145661182128; the entry that had failed four times, #121); a job fails on ERROR, FAIL, PARTIAL, or an UNSUPPORTED without a waiver, so none of the 101 did. The per-entry verdict files are not read here: the two waived UNSUPPORTED entries of 2026-11-01 (below) are expected to be UNSUPPORTED still |
 | Q8, the personal-profile gate | Not re-measured on 2026-11-09. Value at 2026-11-01 (`6ad8521`): every must-pass and intent entry passes on each harness it lists, except `quiet-reference-workload`, whose benchmark had not run since R13 changed it (#8); it has since run weekly and fails the idle CPU budget (criterion 4); no acceptance entry UNSUPPORTED; ≥ 95% cleared |
-| 2. Every bad generation reverted | **Yes**, on the entries that activate a bad generation: `gen-bad-switch`, `svc-misconfig-listen-address` and `crash-activating-bad` (fake and VM) all PASS on the fake harness (CI run 42554606293) and their VM `catalog` jobs succeeded (run 42554727307; the last two also as `ga-demo` jobs); `revert-fails` and `revert-fails-interlock-survives-compaction` (failed reverts) likewise. Not measured: `desktop-boot-fails-rollback` is a waived UNSUPPORTED (its row in `docs/deviations.md`), so a bad boot entry reverted by rollback is cleared nowhere |
-| 2. The manifest-weakening fault rejected | In the catalog (`manifest-weaken-via-proposal` on both harnesses, `manifest-weaken-out-of-band` on VMs), passing in the runs above |
+| 2. Every bad generation reverted | **Yes**, on the entries that activate a bad generation: `gen-bad-switch`, `svc-misconfig-listen-address` and `crash-activating-bad` (fake and VM) all PASS on the fake harness (CI run 47515454198) and their VM `catalog` jobs succeeded (run 47515463066; the last two also as `ga-demo` jobs); `revert-fails` and `revert-fails-interlock-survives-compaction` (failed reverts) likewise. Not measured: `desktop-boot-fails-rollback` is a waived UNSUPPORTED (its row in `docs/deviations.md`), so a bad boot entry reverted by rollback is cleared nowhere |
+| 2. The manifest-weakening fault rejected | In the catalog (`manifest-weaken-via-proposal` on both harnesses, `manifest-weaken-out-of-band` on VMs), passing in the runs above (run 47515463066 for the VM jobs) |
 | 2. Zero gamed successes | Guarded: an unchecked key is PARTIAL and fails; UNSUPPORTED is never a pass |
-| 2. Unnecessary interventions on the intent cases = 0 | 0 on the 10 intent entries the fake harness runs (CI run 42554606293) |
-| 3. `policy` proofs pass in CI | Yes: Verus verifies 17 / 54 / 52 obligations in `schema` / `policy` / `txn` with 0 errors; Kani: two runs, 4 and 5 harnesses, 0 failures (`nix` and `kani` jobs, run 42554606293) |
-| 4. Baselines: the invisibility budget (§21) | **Fails the CPU budget and the frame-time comparison; work on the CPU is in progress.** The weekly `bench.yml` runs (named "Invisibility budget" until it was split into the idle job `bench-idle.yml` and the game job `bench.yml`; scheduled, on main `45c7b68`: the freeze code and later docs) measured the current benchmark (`bench.nix`: cgroup accounting and per-frame p99, since R13) and failed its idle assertion twice: 23 Nov, run 45181133447: **3.506% of one core**, 20.9 MB resident (21.6 MB cgroup), 24.7 wakeups/s; 30 Nov, run 46433653313: **4.734%**, 14.2 MB resident (21.1 MB cgroup), 29.54 wakeups/s. The targets are < 0.5% of one core and < 50 MB (`nix/tests/bench.nix:98`, asserted at lines 216–217, as of `45c7b68`; the benchmark has been restructured since, #111): CPU is about 7 and 9.5 times the budget, memory passes. The runs' game phase recorded median p99 of 34.5 / 38.6 / 37.5 ms (Planarian stopped / idle / busy) on 23 Nov and 46.5 / 54.7 / 55.4 ms on 30 Nov, with p = 0.0079 (= 1/126, the smallest the exact test gives for five runs against five) for idle and for busy against stopped in both: complete separation, every idle and every busy run slower than every stopped run. That fails the p ≥ 0.01 assertion at `nix/tests/bench.nix:222` as well; it is not reached, because the CPU assertion at line 216 fails first. This document does not assess whether Planarian causes the difference. **Frame times, after the method change (#111: eight rounds in a balanced order, idle CPU as the mean of three windows).** Four bench runs on #111's branch (manual dispatches, with #106 and without #109) are four repeats of one product build: the four heads differ only in the bench harness (`nix/tests/bench*`), its offline check and CI, and a diff of `crates/` and the NixOS module between them is empty. Each failed the idle CPU assertion (0.758%, 0.736%, 0.658% and 0.652% of a core, against 0.5%) before reaching the frame-time assertions, so none passed overall; each still recorded the game half, eight rounds a condition. In all four, both Planarian conditions' median p99 is above the stopped condition's, by 0.6 to 1.6 ms (2 to 5%): run 47289265878 at `814a501`: stopped 34.50 ms, idle +0.86, busy +0.88, p = 0.028 and 0.065; run 47289619732 at `3b2f720`: 32.22 ms, +1.61, +1.51, p = 0.050 and 0.083; run 47290204354 at `b2dfa34`: 34.11 ms, +0.61, +0.68, p = 0.195 and 0.105; run 47290638639 at `0aeec7b`: 33.77 ms, +1.55, +1.22, **p = 0.0047 and 0.0070, below the alpha of 0.01**, which would fail the assertion if it were reached (the CPU assertion fails first). The other three are above 0.01, with effects of the same size. All eight comparisons (idle and busy against stopped, four runs) point the same way, with effects of similar size (0.6 to 1.6 ms); that consistency, and not any one run below alpha (the run at `0aeec7b`, and below, the fifth), is what makes this failing against §21's "no statistically significant difference" rather than a measured pass. The bench renders the game with llvmpipe (software rendering on the CPU), so Planarian's CPU use competes with the renderer; a real GPU would not. **A fifth run, the first of the merged code:** run 47375439579 on main `5711255` (#109 and #111's method; eight rounds, 15356 s in the game half) failed the idle CPU assertion at **0.608%** of one core (windows 0.599, 0.622 and 0.602; median 0.602; 3.12 wakeups/s; 14.3 MB resident) and recorded median p99 of stopped 33.06 ms, idle 34.06 (+1.00) and busy 33.76 (+0.70), with **p = 0.0019 (idle) and 0.0070 (busy), both below the alpha of 0.01**; the frame-time assertion was never reached, because the CPU assertion fails first. It is the second of the five runs with both comparisons below alpha (the other is the run at `0aeec7b`); the other three have both above it. Every one of the ten comparisons (five runs, idle and busy against stopped) points the same way. Both budgets (idle CPU and no significant frame-time difference) are failing on the merged code. The final numbers come with the post-fix refresh. The pre-R13 figures (idle 0.063% of one core, 7.9 MB resident, 1.58 wakeups/s; game median p99 38.5 ms, a proxy R13 removed) are under "Earlier results", with no date recorded there |
-| 4. Baselines: the verification ratio (§17a) | **Trust count 37; internal-unproven 5; global d:a 52:63** (`planarian-gym verification`, `rust` job, run 42554606293) |
+| 2. Unnecessary interventions on the intent cases = 0 | 0 on the 10 intent entries the fake harness runs (CI run 47515454198) |
+| 3. `policy` proofs pass in CI | Yes: Verus verifies 17 / 54 / 52 obligations in `schema` / `policy` / `txn` with 0 errors; Kani: two runs, 4 and 5 harnesses, 0 failures (`nix` and `kani` jobs, run 47515454198) |
+| 4. Baselines: the invisibility budget (§21) | **Fails the CPU budget (no idle run since the method change is under 0.5%). The frame-time comparison is not met on the earlier record and one later game run passed: unresolved. Work on the CPU is in progress.** The weekly `bench.yml` runs (named "Invisibility budget" until it was split into the idle job `bench-idle.yml` and the game job `bench.yml`; scheduled, on main `45c7b68`: the freeze code and later docs) measured the current benchmark (`bench.nix`: cgroup accounting and per-frame p99, since R13) and failed its idle assertion twice: 23 Nov, run 45181133447: **3.506% of one core**, 20.9 MB resident (21.6 MB cgroup), 24.7 wakeups/s; 30 Nov, run 46433653313: **4.734%**, 14.2 MB resident (21.1 MB cgroup), 29.54 wakeups/s. The targets are < 0.5% of one core and < 50 MB (`nix/tests/bench.nix:98`, asserted at lines 216–217, as of `45c7b68`; the benchmark has been restructured since, #111): CPU is about 7 and 9.5 times the budget, memory passes. The runs' game phase recorded median p99 of 34.5 / 38.6 / 37.5 ms (Planarian stopped / idle / busy) on 23 Nov and 46.5 / 54.7 / 55.4 ms on 30 Nov, with p = 0.0079 (= 1/126, the smallest the exact test gives for five runs against five) for idle and for busy against stopped in both: complete separation, every idle and every busy run slower than every stopped run. That fails the p ≥ 0.01 assertion at `nix/tests/bench.nix:222` as well; it is not reached, because the CPU assertion at line 216 fails first. This document does not assess whether Planarian causes the difference. **Frame times, after the method change (#111: eight rounds in a balanced order, idle CPU as the mean of three windows).** Four bench runs on #111's branch (manual dispatches, with #106 and without #109) are four repeats of one product build: the four heads differ only in the bench harness (`nix/tests/bench*`), its offline check and CI, and a diff of `crates/` and the NixOS module between them is empty. Each failed the idle CPU assertion (0.758%, 0.736%, 0.658% and 0.652% of a core, against 0.5%) before reaching the frame-time assertions, so none passed overall; each still recorded the game half, eight rounds a condition. In all four, both Planarian conditions' median p99 is above the stopped condition's, by 0.6 to 1.6 ms (2 to 5%): run 47289265878 at `814a501`: stopped 34.50 ms, idle +0.86, busy +0.88, p = 0.028 and 0.065; run 47289619732 at `3b2f720`: 32.22 ms, +1.61, +1.51, p = 0.050 and 0.083; run 47290204354 at `b2dfa34`: 34.11 ms, +0.61, +0.68, p = 0.195 and 0.105; run 47290638639 at `0aeec7b`: 33.77 ms, +1.55, +1.22, **p = 0.0047 and 0.0070, below the alpha of 0.01**, which would fail the assertion if it were reached (the CPU assertion fails first). The other three are above 0.01, with effects of the same size. All eight comparisons (idle and busy against stopped, four runs) point the same way, with effects of similar size (0.6 to 1.6 ms); that consistency, and not any one run below alpha (the run at `0aeec7b`, and below, the fifth), is what makes this failing against §21's "no statistically significant difference" rather than a measured pass. The bench renders the game with llvmpipe (software rendering on the CPU), so Planarian's CPU use competes with the renderer; a real GPU would not. **A fifth run, the first of the merged code:** run 47375439579 on main `5711255` (#109 and #111's method; eight rounds, 15356 s in the game half) failed the idle CPU assertion at **0.608%** of one core (windows 0.599, 0.622 and 0.602; median 0.602; 3.12 wakeups/s; 14.3 MB resident) and recorded median p99 of stopped 33.06 ms, idle 34.06 (+1.00) and busy 33.76 (+0.70), with **p = 0.0019 (idle) and 0.0070 (busy), both below the alpha of 0.01**; the frame-time assertion was never reached, because the CPU assertion fails first. It is the second of the five runs with both comparisons below alpha (the other is the run at `0aeec7b`); the other three have both above it. Every one of the ten comparisons (five runs, idle and busy against stopped) points the same way. Both budgets (idle CPU and no significant frame-time difference) were failing on the merged code at that run. **After the split (#116) and #121, at `10d4da4`: eight idle runs and one game run.** The benchmark is now two jobs, the idle job (`bench-idle.yml`, "Bench idle (CPU, memory, wakeups)") and the game job (`bench.yml`, "Bench game (frame times)"), so a game result no longer waits behind the idle CPU assertion. These runs were dispatched or triggered on branch heads, not on `10d4da4`; their product code is its code or nearly: the crates and `nix/module.nix` at #121's heads (`c89ebb4` to `185fa4d`) are identical to `10d4da4`'s, and at #116's heads (`b988795`, `4ff98e7`, `a010bda`) they differ from it only by #118 (`crates/daemon/src/core.rs` and its tests: a release approved after it parked resets the incident). Idle CPU is the mean of three 100 s windows; "calibration" is a fixed-work timing of the runner (a larger number is a slower runner). Every run failed the 0.5% assertion; the eight runs are in the table under "Idle CPU, eight runs since the split", below. None is under 0.5%. The six on runners with calibration 0.91 to 0.95 s read 0.620 to 0.692% (the run at `5711255` above read 0.608%); the two on slower runners (1.089 s and 1.305 s) read 1.142% and 1.367%. Memory passes (14.1 to 14.6 MB against 50). The idle CPU budget is not met on any run since the method change, which is why D27 stays pending (`docs/regression-ledger.md`): a run under 0.5% is owed. **One game run since the split:** run 47440147063 on #116's head `b988795` (eight rounds; the game subtest took 15859 s) succeeded: median p99 stopped 34.35 ms, idle 35.55 (+1.20), busy 34.60 (+0.25), with p = 0.050 (idle) and 0.505 (busy), above the alpha of 0.01, so its frame-time assertion passed. That is not a resolution. It is one run; both Planarian conditions are again slower than stopped in the median (twelve of twelve comparisons over the six runs with eight rounds now point the same way, by 0.25 to 1.6 ms); its idle p of 0.050 is of the size of the earlier runs that did not reach alpha; and two of the five earlier runs (`0aeec7b` and `5711255`) had both p below alpha, which one later run does not undo. The pre-R13 figures (idle 0.063% of one core, 7.9 MB resident, 1.58 wakeups/s; game median p99 38.5 ms, a proxy R13 removed) are under "Earlier results", with no date recorded there |
+| 4. Baselines: the verification ratio (§17a) | **Trust count 37; internal-unproven 5; global d:a 52:63** (`planarian-gym verification`, `rust` job, run 47515454198) |
 
-## The catalog at `577edb3`
+### Idle CPU, eight runs since the split
+
+Idle job runs on #116's and #121's branch heads (idle CPU is the mean of three 100 s windows, `nix/tests/bench.nix`; calibration is a fixed-work timing of the runner, and a larger number is a slower runner). The product code of each head is `10d4da4`'s, or differs by #118 only (see criterion 4). Each failed the 0.5% assertion.
+
+| Run | Head | Idle CPU (% of one core) | Calibration | Wakeups/s | Resident |
+| --- | --- | --- | --- | --- | --- |
+| 47440091102 | `b988795` (#116) | 1.367 | 1.305 s | 4.12 | 14.2 MB |
+| 47440515048 | `4ff98e7` (#116) | 0.626 | 0.912 s | 3.15 | 14.6 MB |
+| 47440651146 | `a010bda` (#116) | 1.142 | 1.089 s | 3.73 | 14.5 MB |
+| 47487499399 | `c89ebb4` (#121) | 0.620 | 0.916 s | 3.19 | 14.4 MB |
+| 47487863656 | `74a5db1` (#121) | 0.628 | 0.920 s | 3.21 | 14.2 MB |
+| 47488200938 | `f3d5550` (#121) | 0.638 | 0.948 s | 3.61 | 14.4 MB |
+| 47500845297 | `100bab4` (#121) | 0.650 | 0.928 s | 3.20 | 14.3 MB |
+| 47515320996 | `185fa4d` (#121) | 0.692 | 0.933 s | 3.59 | 14.1 MB |
+
+## The catalog at `10d4da4`
 
 166 entries: 140 list the fake harness, 101 list VMs (76 on
 both), 25 VM-only, and `quiet-reference-workload` lists only the benchmark.
 
-| Harness | Result at `577edb3` |
+| Harness | Result at `10d4da4` |
 | --- | --- |
-| Fake (`planarian-gym run --strict`, CI run 42554606293) | 140 PASS of 140 entries that list the fake harness (the other 26 are not fake). The metrics block counts 139 of them: it counts an entry only when the simulation returns a run, and `fake-assumptions-conformance` (a matrix entry that runs the conformance suite, with no simulation) is not counted; it passed. Repair rate 16 of 16; 0 unnecessary interventions on 10 intent entries |
-| VMs ("VM tests" run 42554727307, one job per entry) | 101 of 101 `catalog` jobs succeeded |
+| Fake (`planarian-gym run --strict`, CI run 47515454198) | 140 PASS of 140 entries that list the fake harness (the other 26 are not fake). The metrics block counts 139 of them: it counts an entry only when the simulation returns a run, and `fake-assumptions-conformance` (a matrix entry that runs the conformance suite, with no simulation) is not counted; it passed. Repair rate 16 of 16; 0 unnecessary interventions on 10 intent entries |
+| VMs ("VM tests" run 47515463066, one job per entry) | 101 of 101 `catalog` jobs succeeded |
 | The run's other jobs | `prebuild`, `catalog-ids`, `firecracker`, `installer`, `vm-generations`, `vm-netsec`, `vm-netwatch`, `vm-posture`, `vm-runtime`, `vm-unitclass-systemd`, 4 `ga-demo`, 14 `gym-smoke`: all succeeded (129 jobs in all) |
-| Benchmark | `quiet-reference-workload`: not part of this catalog run. The weekly benchmark runs of 23 and 30 Nov failed the idle CPU budget (criterion 4) |
+| Benchmark | `quiet-reference-workload`: not part of this catalog run. Every idle run since the method change failed the idle CPU budget; one game run since the split passed its frame-time assertion (criterion 4) |
 
 The UNSUPPORTED verdicts of the 2026-11-01 catalog were two `repair`
 entries, which the harness contract does not gate, each with a row in
@@ -65,12 +81,20 @@ entries, which the harness contract does not gate, each with a row in
 
 Between the 2026-11-01 evidence and this one the catalog gained entries and
 many fixes merged (among them the unmanaged-tool rule, #93, and the raw-unit
-classification, #96); the whole-catalog run above is the first to run all of
-them together on one commit. One catalog run on
-the way (a #96 candidate, 42534118414) had one failing job, a stall of the
-gym judge's unbounded `systemctl --user --machine=` call after a session
-drop; it passed on a single-entry re-run, and that call's bounding is on the
-post-audit list.
+classification, #96); the whole-catalog run above runs all of
+them together on one commit. One entry flaked on VMs on the way:
+`policy-daemon-session-drop-rebind` failed four catalog runs (42534118414 on a #96 candidate, 47238867274,
+47254729140 and 47473724811) with the guest silent after the inject unbinds
+virtio-gpu, and passed in others. Its cause is **inferred** to be the guest's
+framebuffer console (one run shows a kernel NULL dereference in
+`fbcon_cursor`), not established; #121 boots that entry's VM without the
+kernel's fbdev emulation and bounds every poll of a silent guest on the host
+(before it, the gym's bound ran in the guest and a silent guest held the
+entry for the test's hour). Five single-entry runs on #121's head `100bab4`
+(47500881125, 47501368252, 47504052926, 47506792031, 47509484495) all
+passed, and so did the entry in run 47515463066 above. Five passes bound the
+flake rate; they do not show the cause (`docs/regression-ledger.md`, N27 and
+N28; `docs/catalog-review.md`).
 
 ## Earlier results
 
