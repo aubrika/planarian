@@ -1,4 +1,4 @@
-import signal, threading, time
+import signal, socket, threading, time
 from vm_guard import GuestSilent, bounded
 
 # A broken guard would hang the test: fail instead after 30 s.
@@ -24,6 +24,28 @@ except GuestSilent as e:
     assert "the poll did not answer within 0.3 s" in str(e), str(e)
 took = time.monotonic() - t0
 assert 0.25 <= took < 3, took
+
+# The real shape: a blocked read on a socket the peer never answers (the
+# driver's shell socket) is GuestSilent; closing the socket then ends the
+# abandoned thread (what happens when the test's limit closes the driver's).
+a, b = socket.socketpair()
+ended = threading.Event()
+def read_forever():
+    try:
+        b.recv(4096)
+    except OSError:
+        pass
+    finally:
+        ended.set()
+try:
+    bounded(read_forever, 0.3, "the socket read")
+    raise SystemExit("a blocked socket read was not bounded")
+except GuestSilent:
+    pass
+assert not ended.is_set(), "the abandoned read ended before the socket was closed"
+a.close()
+assert ended.wait(5), "the abandoned thread did not end when its peer closed"
+b.close()
 
 # A call just inside the bound is not cut off.
 assert bounded(lambda: (time.sleep(0.1), "late")[1], 2) == "late"

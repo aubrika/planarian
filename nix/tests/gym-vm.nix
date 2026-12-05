@@ -666,6 +666,11 @@ let
                     for label, cmd in (("judge output so far", f"cat {out}"), ("dmesg", "dmesg | tail -n 300")):
                         try:
                             print(f"{label}:\n" + vm_guard.bounded(lambda: machine.execute(cmd, timeout=30), 45)[1])
+                        except vm_guard.GuestSilent as e2:
+                            # The abandoned call is still reading the shell: a
+                            # further command on it would interleave with it.
+                            print(f"{label}: not readable ({e2}); no further reads")
+                            break
                         except Exception as e2:
                             print(f"{label}: not readable ({e2})")
                     raise Exception("the guest stopped answering while the judge ran (see the log above)")
