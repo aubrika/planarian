@@ -618,6 +618,7 @@ let
         # The host-side bound on calls to a silent guest (nix/tests/vm_guard.py,
         # checked offline by the flake check `vm-guard`).
         _spec = importlib.util.spec_from_file_location("vm_guard", "${./vm_guard.py}")
+        assert _spec is not None and _spec.loader is not None  # the driver type-checks this script
         vm_guard = importlib.util.module_from_spec(_spec)
         _spec.loader.exec_module(vm_guard)
         ID = ${builtins.toJSON id}
