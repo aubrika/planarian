@@ -1751,6 +1751,30 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
         }
     }
 
+    /// What a committed release of `unit` does besides lifting the override
+    /// (§13, R08): the units stopped together with it are released, and the
+    /// incident on it is reopened (a human acted: budget and backoff reset).
+    /// Called only once the release has committed, from the direct release and
+    /// from an approval that committed one parked for an administrator: a
+    /// refused, expired or cancelled release never reaches it.
+    fn after_release(&mut self, unit: &UnitId, peer: &Peer) {
+        let with = format!("stopped together with {unit}");
+        let linked: Vec<UnitId> = self
+            .ledger()
+            .overrides
+            .iter()
+            .filter(|o| o.attribution == Attribution::Inferred && o.reason == with)
+            .map(|o| o.unit.clone())
+            .collect();
+        for u in linked {
+            let _ = self.submit_for(Transition::LiftOverride(u), peer.clone(), Source::User, with.clone());
+        }
+        let now = self.b.clock().now();
+        if let Some(i) = self.incidents.human_acted(unit, now) {
+            self.journal(Record::Incident(i));
+        }
+    }
+
     /// The response to a submission; one parked for approval says, in one
     /// line, what it would change (§16 *Approvals show the change*).
     fn respond(&self, r: &Submitted) -> Response {
@@ -2983,7 +3007,29 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
         resp
     }
 
-    fn user_submit(&mut self, mut t: Transition, peer: Peer, source: Source, reason: String) -> Response {
+    /// A human-submitted transition. A release that commits does its
+    /// after-commit work here (`after_release`), whichever way it came: the CLI
+    /// `release`, an `ask` ("resume X", "start X again": a proposal or a
+    /// chosen match), or one deferred and resumed. A release parked for
+    /// approval does it in `Request::Approve`.
+    fn user_submit(&mut self, t: Transition, peer: Peer, source: Source, reason: String) -> Response {
+        let lifted = match &t {
+            Transition::LiftOverride(u) => Some(u.clone()),
+            _ => None,
+        };
+        let resp = self.submit_for(t, peer.clone(), source, reason);
+        // Incident control state changes only on an authorized, successful
+        // human action (§13, R08): a refused or failed release leaves the
+        // record, its budget and cooldown alone.
+        if let Some(unit) = lifted
+            && matches!(&resp, Response::Done { state: TxnState::Committed, .. })
+        {
+            self.after_release(&unit, &peer);
+        }
+        resp
+    }
+
+    fn submit_for(&mut self, mut t: Transition, peer: Peer, source: Source, reason: String) -> Response {
         // §12d: even an explicitly unbounded hold release ends at boot. Use
         // the same lifetime for the override and its backend marker.
         if let Transition::SetOverride(o) = &mut t
@@ -3289,36 +3335,7 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
                 self.user_submit(Transition::SetOverride(o), peer, Source::User, reason)
             }
             Request::LiftOverride { unit } => {
-                let r = self.user_submit(
-                    Transition::LiftOverride(unit.clone()),
-                    peer.clone(),
-                    Source::User,
-                    "from the CLI".into(),
-                );
-                // Incident control state changes only on an authorized,
-                // successful human action (§13, R08): a refused or failed
-                // release leaves the record, its budget and cooldown alone.
-                let released = matches!(&r, Response::Done { state: TxnState::Committed, .. });
-                if !released {
-                    return r;
-                }
-                // Releasing an inferred stop also releases what went down with it.
-                let with = format!("stopped together with {unit}");
-                let linked: Vec<UnitId> = self
-                    .ledger()
-                    .overrides
-                    .iter()
-                    .filter(|o| o.attribution == Attribution::Inferred && o.reason == with)
-                    .map(|o| o.unit.clone())
-                    .collect();
-                for u in linked {
-                    let _ = self.user_submit(Transition::LiftOverride(u), peer.clone(), Source::User, with.clone());
-                }
-                let now = self.b.clock().now();
-                if let Some(i) = self.incidents.human_acted(&unit, now) {
-                    self.journal(Record::Incident(i));
-                }
-                r
+                self.user_submit(Transition::LiftOverride(unit), peer, Source::User, "from the CLI".into())
             }
             Request::Stop { unit } => {
                 // §14: a CLI StopUnit is rewritten so the repair loop can't race it.
@@ -3462,6 +3479,10 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
                 let (s, defs) = self.observe();
                 let approver = self.authz(&peer);
                 let parked = self.ex.parked.values().find(|p| p.bound_to == hash).cloned();
+                let released = parked.as_ref().and_then(|pk| match &pk.proposal.transition {
+                    Transition::LiftOverride(u) => Some(u.clone()),
+                    _ => None,
+                });
                 let (pre, policy) = (s.digest(), self.ex.policy_version());
                 let built = self.waiting_built();
                 let r = self.ex.approve(&hash, &approver, &s, &defs);
@@ -3529,7 +3550,13 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
                     };
                     self.awaiting_post.push(rec);
                 }
-                self.respond(&r)
+                let resp = self.respond(&r);
+                if let Some(unit) = released
+                    && matches!(&resp, Response::Done { state: TxnState::Committed, .. })
+                {
+                    self.after_release(&unit, &peer);
+                }
+                resp
             }
             Request::Cancel { txn } => {
                 let Some(p) = self.ex.parked.get(&txn) else {
