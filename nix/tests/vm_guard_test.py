@@ -23,7 +23,7 @@ try:
 except GuestSilent as e:
     assert "the poll did not answer within 0.3 s" in str(e), str(e)
 took = time.monotonic() - t0
-assert 0.25 <= took < 3, took
+assert 0.25 <= took < 0.3 + 0.25, took  # the bound, not twice it or 0.5 s more
 
 # The real shape: a blocked read on a socket the peer never answers (the
 # driver's shell socket) is GuestSilent; closing the socket then ends the
@@ -37,11 +37,14 @@ def read_forever():
         pass
     finally:
         ended.set()
+t0 = time.monotonic()
 try:
     bounded(read_forever, 0.3, "the socket read")
     raise SystemExit("a blocked socket read was not bounded")
 except GuestSilent:
     pass
+took = time.monotonic() - t0
+assert 0.25 <= took < 0.3 + 0.25, took
 assert not ended.is_set(), "the abandoned read ended before the socket was closed"
 a.close()
 assert ended.wait(5), "the abandoned thread did not end when its peer closed"
