@@ -1,15 +1,16 @@
-name: Invisibility budget
+name: Bench game (frame times)
 
-# SPEC §21 (catalog quiet-reference-workload): the idle budget and the
-# reference game's frame times with Planarian stopped, idle and busy. On
-# demand and weekly: it downloads Xonotic (about 1 GB) and runs for a while.
+# SPEC §21 (catalog quiet-reference-workload): the reference game's frame
+# times with Planarian stopped, idle and busy (bench.game). On demand and
+# weekly, never on pull requests: it downloads Xonotic (about 1 GB) and runs
+# for hours. The idle budget is the separate job bench-idle.yml.
 on:
   workflow_dispatch:
   schedule:
     - cron: "17 3 * * 1"
 
 jobs:
-  invisibility:
+  game:
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     steps:
@@ -23,13 +24,13 @@ jobs:
           extra_nix_config: |
             system-features = nixos-test benchmark big-parallel kvm
             http2 = false
-      - run: nix build -L .#legacyPackages.x86_64-linux.bench.invisibility -o bench
+      - run: nix build -L .#legacyPackages.x86_64-linux.bench.game -o bench
       - name: Report
         if: always()
         run: cat bench/report.json || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: invisibility-report
+          name: bench-game-report
           path: bench/report.json
           if-no-files-found: ignore

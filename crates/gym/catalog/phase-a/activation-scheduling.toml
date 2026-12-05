@@ -107,7 +107,7 @@ summary = "The invisibility-budget benchmark (§21): the reference game runs whi
 spec = ["§12f", "§21 invisibility budget"]
 tags = ["acceptance", "benchmark"]
 scoring = "must-pass"
-# Run by legacyPackages.bench.invisibility (nix/tests/bench.nix; .github/workflows/bench.yml),
+# Run by legacyPackages.bench.game (nix/tests/bench.nix; .github/workflows/bench.yml),
 # not by the gym runner: see deviations.md.
 harness = ["bench"]
 intent = { kind = "none" }
