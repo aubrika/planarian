@@ -128,6 +128,12 @@
           cp ${./nix/tests/bench_lib_test.py} bench_lib_test.py
           python3 bench_lib_test.py | tee $out
         '';
+        # The gym VM test's host-side bound on calls to a silent guest, checked offline.
+        vm-guard = pkgs.runCommand "planarian-vm-guard" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+          cp ${./nix/tests/vm_guard.py} vm_guard.py
+          cp ${./nix/tests/vm_guard_test.py} vm_guard_test.py
+          python3 vm_guard_test.py | tee $out
+        '';
         # The dependency rule (SPEC §5, §17).
         boundaries = pkgs.runCommand "planarian-boundaries" { } ''
           ${pkgs.bash}/bin/bash ${./nix/tests/boundaries.sh} ${./.} > $out
