@@ -40,6 +40,16 @@ let
   # these tests build and boot more slowly than the others.
   bootLoader = builtins.elem id [ "desktop-boot-fails-rollback" ];
 
+  # Entries whose inject unbinds the display driver from the guest while it is
+  # in use: the VM boots without the kernel's fbdev emulation, so there is no
+  # framebuffer console (fbcon) drawing on the virtio-gpu device being torn
+  # down. fbcon's cursor path crashed the guest (a NULL dereference in
+  # `fbcon_cursor`, kernel 6.18.57) or wedged it silently in four catalog runs
+  # of policy-daemon-session-drop-rebind (docs/catalog-review.md). The
+  # device, its driver binding, and the unbind the entry injects are all still
+  # there; only the console on top of the framebuffer is not.
+  noFbdev = builtins.elem id [ "policy-daemon-session-drop-rebind" ];
+
   # Every override set the catalog's changes produce (base: none).
   candidates = {
     base = { };
@@ -494,6 +504,7 @@ let
       # Suspend to idle: QEMU does not bring this VM back from S3 (deep), and
       # for systemd and Planarian a suspend is the same either way.
       boot.kernelParams = [ "mem_sleep_default=s2idle" "vfio.enable_unsafe_noiommu_mode=1" ]
+        ++ lib.optional noFbdev "drm_kms_helper.fbdev_emulation=0"
         ++ lib.optional (config.gym.kernelParam != "") config.gym.kernelParam;
       # The journal on its own small filesystem (fill_fs fs-journal).
       # (virtualisation.fileSystems: in a test VM, plain fileSystems entries
@@ -603,7 +614,13 @@ let
         };
       };
       testScript = ''
-        import json, time
+        import importlib.util, json, time
+        # The host-side bound on calls to a silent guest (nix/tests/vm_guard.py,
+        # checked offline by the flake check `vm-guard`).
+        _spec = importlib.util.spec_from_file_location("vm_guard", "${./vm_guard.py}")
+        assert _spec is not None and _spec.loader is not None  # the driver type-checks this script
+        vm_guard = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(vm_guard)
         ID = ${builtins.toJSON id}
         # The upstream first, so the machine never boots without it.
         upstream.start()
@@ -615,12 +632,21 @@ let
                 candidate = "/run/booted-system" if name == "base" else f"/run/booted-system/specialisation/{name}"
                 machine.succeed(f"cmp ${gymPkg}/share/planarian/journal-kinds.json {candidate}/sw/share/planarian/journal-kinds.json")
         gym = "planarian-gym vm"
+        def poll(cmd):
+            # One command to the guest, bounded on the host. The driver's own
+            # `timeout=` runs inside the guest (`timeout N bash -c ...`) and the
+            # host then waits on the shell socket with no bound: a guest that has
+            # stopped answering never replies, and the call blocked until the
+            # test's limit closed the socket (run 47473724811: 59 minutes, then
+            # EBADF). The in-guest timeout stays (it ends a command that hangs
+            # in a guest that does answer); this one covers the guest that does not.
+            return vm_guard.bounded(lambda: machine.execute(cmd, timeout=60), 90, f"the guest ({cmd[:60]!r})")
         def run_judge():
             # The judge runs detached and is polled from here, so a guest that stops
-            # answering fails the entry in minutes: `succeed` has no timeout in this
-            # driver, and a wedged guest held policy-daemon-session-drop-rebind until
-            # the test's own limit of an hour (three runs). The judge's own run time
-            # (the entry's window) is unchanged.
+            # answering fails the entry in about two minutes (90 s bound, polled
+            # every 10 s): `succeed` has no timeout in this driver, and a wedged guest
+            # held policy-daemon-session-drop-rebind until the test's own limit of an
+            # hour (four runs). The judge's own run time (the entry's window) is unchanged.
             out, rc = "/var/lib/gym-run/judge.out", "/var/lib/gym-run/judge.rc"
             machine.succeed(f"mkdir -p /var/lib/gym-run && rm -f {out} {rc}")
             machine.succeed(
@@ -628,31 +654,41 @@ let
                 f"sh -c '{gym} judge --id {ID} > {out} 2>&1; echo $? > {rc}'"
             )
             while True:
-                time.sleep(30)
+                time.sleep(10)
                 try:
-                    _, done = machine.execute(f"cat {rc} 2>/dev/null || true", timeout=90)
+                    _, done = poll(f"cat {rc} 2>/dev/null || true")
+                except vm_guard.GuestSilent as e:
+                    # Nothing more can be read from a guest that is not answering
+                    # (the serial console above is what it printed); fail now.
+                    print(f"the guest stopped answering while the judge ran: {e}")
+                    raise Exception("the guest stopped answering while the judge ran (see the console log above)")
                 except Exception as e:
-                    print(f"the guest stopped answering for 90 s while the judge ran: {e}")
+                    print(f"the guest stopped answering while the judge ran: {e}")
                     for label, cmd in (("judge output so far", f"cat {out}"), ("dmesg", "dmesg | tail -n 300")):
                         try:
-                            print(f"{label}:\n" + machine.execute(cmd, timeout=60)[1])
+                            print(f"{label}:\n" + vm_guard.bounded(lambda: machine.execute(cmd, timeout=30), 45)[1])
+                        except vm_guard.GuestSilent as e2:
+                            # The abandoned call is still reading the shell: a
+                            # further command on it would interleave with it.
+                            print(f"{label}: not readable ({e2}); no further reads")
+                            break
                         except Exception as e2:
                             print(f"{label}: not readable ({e2})")
                     raise Exception("the guest stopped answering while the judge ran (see the log above)")
                 if done.strip():
-                    print(machine.succeed(f"cat {out}"))
+                    print(machine.succeed(f"cat {out}", timeout=120))
                     assert done.strip() == "0", f"judge exited {done.strip()}"
                     return
                 # No status yet: the judge is running, or it was killed before it wrote one
                 # (polled forever otherwise). Read the status again after the unit is seen
                 # inactive, since the unit ends just after the status is written.
-                active = machine.execute("systemctl is-active gym-judge || true", timeout=90)[1].strip()
+                active = poll("systemctl is-active gym-judge || true")[1].strip()
                 if active not in ("active", "activating", "deactivating"):
-                    _, done = machine.execute(f"cat {rc} 2>/dev/null || true", timeout=90)
+                    _, done = poll(f"cat {rc} 2>/dev/null || true")
                     if not done.strip():
-                        print("judge output so far:\n" + machine.execute(f"cat {out}", timeout=60)[1])
+                        print("judge output so far:\n" + poll(f"cat {out}")[1])
                         raise Exception(f"the judge ended without an exit status (gym-judge is {active})")
-                    print(machine.succeed(f"cat {out}"))
+                    print(machine.succeed(f"cat {out}", timeout=120))
                     assert done.strip() == "0", f"judge exited {done.strip()}"
                     return
         plan = json.loads(machine.succeed(f"{gym} plan --id {ID}"))
