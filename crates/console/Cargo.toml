@@ -16,5 +16,11 @@ planarian-ipc.workspace = true
 serde_json.workspace = true
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "canvas", "x11", "wayland", "fira-sans", "smol"] }
 
+[dev-dependencies]
+proptest.workspace = true
+# Fira Sans's bytes and a font reader, to check the width estimate against a real font.
+iced_graphics = { version = "0.14", default-features = false, features = ["fira-sans"] }
+ttf-parser = "0.25"
+
 [lints]
 workspace = true

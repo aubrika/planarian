@@ -1,7 +1,10 @@
 //! `planarian-console`: the read-only visual console (SPEC §16a).
 //!
-//! Views: Graph (desired, observed and health per unit as three indicators;
-//! edge style by kind; suppressed units hatched; Unknown units grey with a
+//! Views: Graph (units grouped by what they are, each saying its state in
+//! words with a shape and colour, and desired, observed and health as three
+//! captioned indicators; Planarian's own network-hold helpers hidden unless
+//! asked for, a held unit marked on itself; edge style by kind, drawn for the
+//! selected unit; suppressed units hatched; Unknown units grey with a
 //! stale-clock mark), Timeline (transactions with their journal states),
 //! Generations, Incidents. Buttons: undo, override and release, which the
 //! daemon runs as Runtime transitions with the user as the actor. It reads
@@ -13,7 +16,7 @@
 mod graph;
 mod mark;
 
-use iced::widget::{button, canvas, column, container, row, rule, scrollable, text};
+use iced::widget::{button, canvas, column, container, responsive, row, rule, scrollable, text};
 use iced::{Color, Element, Fill, Subscription, Task, Theme, color, time, window};
 use mark::{Mark, Motion};
 use planarian_ipc::{ConsoleReport, Request, Response, SOCKET, status_words, waiting_words};
@@ -89,6 +92,10 @@ enum Message {
     Frame,
     Show(View),
     Select(UnitId),
+    /// Show Planarian's own `planarian-hold@<unit>` helpers in the graph.
+    ToggleInternal,
+    /// Draw every link, not only the selected unit's.
+    ToggleLinks,
     Undo,
     Suppress(UnitId),
     LiftOverride(UnitId),
@@ -110,6 +117,10 @@ struct Console {
     /// `PLANARIAN_REDUCED_MOTION=1`: show the still mark instead of motion.
     reduced_motion: bool,
     graph_cache: canvas::Cache,
+    /// Graph view: show the internal hold helpers (hidden by default).
+    show_internal: bool,
+    /// Graph view: draw every link (only the selected unit's by default).
+    show_links: bool,
 }
 
 impl Console {
@@ -135,6 +146,8 @@ impl Console {
             seconds: 0.0,
             reduced_motion,
             graph_cache: canvas::Cache::new(),
+            show_internal: false,
+            show_links: false,
         };
         (c, Task::done(Message::Tick))
     }
@@ -218,6 +231,14 @@ impl Console {
                 self.selected = Some(u);
                 self.graph_cache.clear();
             }
+            Message::ToggleInternal => {
+                self.show_internal = !self.show_internal;
+                self.graph_cache.clear();
+            }
+            Message::ToggleLinks => {
+                self.show_links = !self.show_links;
+                self.graph_cache.clear();
+            }
             Message::Undo => self.act(Request::Undo),
             Message::Suppress(unit) => self.act(Request::SetOverride {
                 unit,
@@ -287,31 +308,105 @@ impl Console {
     }
 
     fn graph_view<'a>(&'a self, r: &'a ConsoleReport) -> Element<'a, Message> {
-        let canvas = canvas(graph::Graph { report: r, selected: self.selected.as_ref(), cache: &self.graph_cache })
+        let (selected, show_internal, show_links, cache) =
+            (self.selected.as_ref(), self.show_internal, self.show_links, &self.graph_cache);
+        // The canvas is as tall as its groups need, inside a scrollable, so a
+        // long list scrolls instead of squeezing boxes together; a window
+        // narrower than one box scrolls sideways instead of clipping the boxes.
+        let canvas = responsive(move |size| {
+            let placed = graph::layout(r, show_internal, size.width);
+            scrollable(
+                canvas(graph::Graph { report: r, selected, show_internal, show_links, cache })
+                    .width(placed.width)
+                    .height(placed.height),
+            )
+            .direction(scrollable::Direction::Both {
+                vertical: scrollable::Scrollbar::default(),
+                horizontal: scrollable::Scrollbar::default(),
+            })
             .width(Fill)
-            .height(Fill);
-        let side: Element<'_, Message> =
-            match self.selected.as_ref().and_then(|u| r.nodes.iter().find(|n| &n.unit == u)) {
-                None => column![text("Select a unit.").size(14), text(graph::LEGEND).size(12),].spacing(8).into(),
-                Some(n) => {
-                    let action = if n.suppressed {
-                        button(text("Let it run again")).on_press(Message::LiftOverride(n.unit.clone()))
-                    } else {
-                        button(text("Leave it alone")).on_press(Message::Suppress(n.unit.clone()))
-                    };
-                    column![
-                        text(n.unit.to_string()).size(16),
-                        text(format!("desired: {}{}", n.desired, if n.expected { "" } else { " (not now)" })).size(14),
-                        text(format!("observed: {}", n.observed)).size(14),
-                        text(format!("health: {}", status_words(&n.health))).size(14),
-                        action,
-                        text(graph::LEGEND).size(12),
-                    ]
-                    .spacing(8)
-                    .into()
+            .height(Fill)
+            .into()
+        });
+        let internal = r.nodes.len() - graph::visible(r, false).len();
+        let toggles = row![
+            text(graph::summary(r, show_internal)).size(14),
+            iced::widget::space::horizontal(),
+            button(text(if show_links { "Links: all" } else { "Links: selected unit" }).size(13))
+                .on_press(Message::ToggleLinks)
+                .style(button::secondary),
+            button(
+                text(if show_internal {
+                    "Hide internal units".to_string()
+                } else {
+                    format!("Show internal units ({internal})")
+                })
+                .size(13)
+            )
+            .on_press(Message::ToggleInternal)
+            .style(button::secondary),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+        let side: Element<'_, Message> = match self
+            .selected
+            .as_ref()
+            .and_then(|u| r.nodes.iter().find(|n| &n.unit == u))
+        {
+            None => scrollable(
+                column![
+                    text("Select a unit to see what it is doing, what it needs and what needs it.").size(14),
+                    text(graph::LEGEND).size(13),
+                ]
+                .spacing(10)
+                .width(Fill),
+            )
+            .into(),
+            Some(n) => {
+                let d = graph::detail(r, n);
+                let (action, explain) = if n.suppressed {
+                    (
+                            button(text("Let Planarian repair it again")).on_press(Message::LiftOverride(n.unit.clone())),
+                            "Planarian is leaving this unit exactly as it is. Press to let it repair this unit again if it stops or fails (this does not start it by itself).".to_string(),
+                        )
+                } else {
+                    (
+                        button(text("Stop repairing this unit")).on_press(Message::Suppress(n.unit.clone())),
+                        format!(
+                            "Planarian will leave it exactly as it is, even if it stops or fails, until you release it: press \"Let Planarian repair it again\" here, or run `planarian release {}`.",
+                            n.unit
+                        ),
+                    )
+                };
+                let mut panel = column![
+                    text(d.title).size(18).line_height(text::LineHeight::Relative(1.4)).width(Fill),
+                    text(d.id).size(12).color(MUTED).width(Fill),
+                    text(d.state).size(15).width(Fill),
+                ]
+                .spacing(8)
+                .width(Fill);
+                for l in d.lines {
+                    panel = panel.push(text(l).size(14).width(Fill));
                 }
-            };
-        row![canvas, container(side).width(280)].spacing(12).into()
+                if !d.needs.is_empty() {
+                    panel = panel.push(text(format!("Needs: {}", d.needs.join(", "))).size(14).width(Fill));
+                }
+                if !d.needed_by.is_empty() {
+                    panel = panel.push(text(format!("Needed by: {}", d.needed_by.join(", "))).size(14).width(Fill));
+                }
+                scrollable(
+                    panel
+                        .push(action)
+                        .push(text(explain).size(13).color(MUTED).width(Fill))
+                        .push(text(graph::LEGEND).size(12).color(MUTED).width(Fill)),
+                )
+                .into()
+            }
+        };
+        column![toggles, row![canvas, container(side).width(300).padding(4)].spacing(12).height(Fill)]
+            .spacing(8)
+            .height(Fill)
+            .into()
     }
 }
 

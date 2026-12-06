@@ -2342,9 +2342,12 @@ name = "planarian-console"
 version = "0.0.0"
 dependencies = [
  "iced",
+ "iced_graphics",
  "planarian-ipc",
  "planarian-schema",
+ "proptest",
  "serde_json",
+ "ttf-parser",
 ]
 
 [[package]]
