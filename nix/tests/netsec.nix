@@ -488,9 +488,38 @@ pkgs.testers.runNixOSTest {
             died = mono("wireguard-gym.service", "InactiveEnterTimestampMonotonic")
             hold_at = mono("planarian-hold@wireguard-gym.service", "ActiveEnterTimestampMonotonic")
             assert hold_at >= died > 0, f"delay {delay}: hold active at {hold_at}, unit died at {died}"
-            machine.fail(up_ok())
-            peer.fail(new_ssh("alice"))
-            # The alarm is not instant: it comes about 21 s to 48 s after the
+            # Each check that must fail proves the hold only while the hold
+            # stands through all of it, and the daemon may legitimately
+            # restart the VPN and lift the hold while one runs (catalog
+            # 47626790895: the ssh check, two 5 s attempts, connected 0.3 s
+            # after the lift). So: held when it starts; if it fails, as it
+            # should, that is the proof. If it got through, that is a leak
+            # unless this round's hold lifted while it ran and the connection
+            # came after the lift, both read on the machine's own clock.
+            hold_unit = "planarian-hold@wireguard-gym.service"
+            def fails_while_held(run, what, connected_at):
+                machine.succeed(f"systemctl is-active {hold_unit}")
+                rc, out = run()
+                if rc != 0:
+                    return
+                lifted = machine.execute(f"systemctl is-active {hold_unit}")[0] != 0
+                lifted_at = mono(hold_unit, "InactiveEnterTimestampMonotonic")
+                assert lifted and lifted_at > hold_at, f"delay {delay}: {what} got through while held"
+                at = connected_at(out)
+                assert at * 1e6 >= lifted_at, (
+                    f"delay {delay}: {what} got through at {at} s, before the hold lifted at {lifted_at / 1e6} s")
+            # up_ok(), with when it connected: its start (/proc/uptime) plus
+            # curl's own time to connect.
+            up_timed = (f"s=$(cut -d' ' -f1 /proc/uptime); "
+                        f"curl -sf --max-time 5 -o /dev/null -w '%{{time_connect}}' http://{UP}:8000/ && echo \" $s\"")
+            def ssh_connected_at(_):
+                line = machine.succeed(
+                    "journalctl -b -o short-monotonic --no-pager | grep 'Accepted publickey for alice' | tail -n 1")
+                return float(line.split("]")[0].strip("[ "))
+            fails_while_held(lambda: machine.execute(up_timed, timeout=60), "the upstream",
+                             lambda out: sum(float(x) for x in out.split()))
+            fails_while_held(lambda: peer.execute(new_ssh("alice"), timeout=60), "a new ssh login", ssh_connected_at)
+            # The alarm is not instant: it comes about 15 s to 48 s after the
             # kill (the held tunnel's probe blocks the daemon's tick for 10 s),
             # so wait for it, bounded. A lost alarm still fails; a late one
             # passes.
