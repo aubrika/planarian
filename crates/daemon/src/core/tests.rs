@@ -3088,6 +3088,51 @@ fn a_unit_started_after_the_ticks_read_is_not_restarted_by_the_repair() {
     r.ticks(stable);
     assert_eq!(restarts(&r), 0, "{:?}", r.core.notices);
     assert!(r.core.incidents.active_for(&web).is_none(), "the incident closes");
+    // Its skip is not carried into the next incident.
+    assert!(!r.core.repair_skips.contains_key(&web), "a closed incident's skips were kept");
+}
+
+/// D32 (review): a unit down at every tick's read and up at every second look
+/// (systemd restarting it in a loop) forgoes at most `REPAIR_SKIPS_MAX`
+/// repairs in a row; then it is repaired as before, into the incident's
+/// attempts, backoff and escalation.
+#[test]
+fn a_unit_flapping_between_the_two_reads_is_repaired_after_the_bound() {
+    let (mut r, web) = killed_held_tool();
+    let mut repaired_at = None;
+    for t in 1..=(REPAIR_SKIPS_MAX as usize + 4) {
+        {
+            let mut w = r.fake.w();
+            if w.units.get(&web).is_some_and(|u| u.observed == Observed::Active) {
+                w.kill(&web);
+            }
+            w.set_after_observe.insert(web.clone(), Observed::Active);
+        }
+        r.ticks(1);
+        if repaired_at.is_none() && restarts(&r) >= 1 {
+            repaired_at = Some(t);
+            // A repair made starts the count again.
+            assert!(!r.core.repair_skips.contains_key(&web), "the skips were not reset by the repair");
+        }
+    }
+    let t = repaired_at.expect("never repaired: the skips are unbounded");
+    assert_eq!(t, REPAIR_SKIPS_MAX as usize + 1, "repaired on tick {t}, not just past the bound");
+    assert!(r.core.incidents.active_for(&web).is_some_and(|i| !i.attempts.is_empty()), "counted as an attempt");
+}
+
+/// D32: the second look is charged to the shared second-look budget
+/// (`RESIDUE_LOOK_WAIT`, D29's one bound): its read's time comes off it.
+#[test]
+fn the_second_look_is_charged_to_the_shared_budget() {
+    let (mut r, web) = killed_held_tool();
+    {
+        let mut w = r.fake.w();
+        w.set_after_observe.insert(web.clone(), Observed::Active);
+        w.command_cost = Millis(1_000);
+    }
+    r.ticks(1);
+    assert_eq!(restarts(&r), 0, "precondition: the second look was made and found it started");
+    assert_eq!(r.core.residue_left, Millis(RESIDUE_LOOK_WAIT.0 - 1_000), "the look's read was not charged");
 }
 
 /// D32 (b): still down at the second look: repaired in that tick, as before.

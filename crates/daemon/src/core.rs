@@ -93,6 +93,12 @@ pub const HOLD_WAIT: Millis = Millis::secs(5);
 /// one hung read, must not defer every hold and lift of the tick (D29).
 /// Spent, a unit takes the path it took before the second look.
 pub const RESIDUE_LOOK_WAIT: Millis = Millis::secs(5);
+/// D32: how many repairs in a row an incident may forgo because its target
+/// was found started at the second look. A unit read down at every tick's
+/// start and up at every second look (systemd restarting it in a loop) would
+/// otherwise escape the incident's attempts, backoff and escalation for
+/// ever; past this it is repaired as before, and so counted.
+pub const REPAIR_SKIPS_MAX: u8 = 3;
 /// §12d: how long a hold the host has not confirmed waits before it is
 /// asked for again (its job may still land meanwhile; the host is checked
 /// every tick).
@@ -218,6 +224,9 @@ pub struct Core<B: Backends + Clone, S: Store> {
     last: Option<(SystemState, UnitDefs)>,
     choices: BTreeMap<u32, Vec<intent::Match>>,
     incident_parked: BTreeMap<IncidentId, TxnId>,
+    /// D32: repairs not made in a row, per incident, because the second look
+    /// found the target started (`REPAIR_SKIPS_MAX` bounds them).
+    repair_skips: BTreeMap<UnitId, (IncidentId, u8)>,
     /// Slow ticks warned (P9), and when the last warning was.
     pub slow_tick_warnings: u64,
     last_slow_warning: Option<Timestamp>,
@@ -501,6 +510,7 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             last: None,
             choices: BTreeMap::new(),
             incident_parked: BTreeMap::new(),
+            repair_skips: BTreeMap::new(),
             slow_tick_warnings: 0,
             last_slow_warning: None,
             slow_ticks_unwarned: 0,
@@ -1772,7 +1782,10 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
     }
 
     /// The repair's second look (D32): whether a unit the tick read down has
-    /// started since (Active, or Transitioning: being started). The same
+    /// started since: Active, or Transitioning. Having read it inactive, a
+    /// second read of a transition can only be a start since (a unit does not
+    /// go from inactive to `deactivating` without starting first; the same
+    /// reading as D29's `started_now`). The same
     /// read as residue's, charged to the same per-tick budget
     /// (`RESIDUE_LOOK_WAIT`), so the D29 bound stays one: second looks
     /// share 5 s a tick. Not made once that is spent, and an unreadable
@@ -2973,6 +2986,9 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
         let parked = self.ex.parked.clone();
         let ex = &self.ex;
         self.incident_parked.retain(|_, t| parked.contains_key(t) || ex.is_waiting(*t));
+        // Skips count for the incident they were made in, while it is open.
+        let incidents = &self.incidents;
+        self.repair_skips.retain(|u, (id, _)| incidents.active_for(u).is_some_and(|i| i.id == *id));
         // §12f (P8): in quiet mode a deferred repair is deferred in fact: the
         // loop skips it, so its budget and backoff do not advance.
         let quiet = self.quiet;
@@ -3067,11 +3083,18 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             // starting, the repair is not made: no attempt is recorded and no
             // budget spent, and the next tick's read decides. Still down, or
             // unreadable, or the second-look budget spent: repaired as before.
+            // At most `REPAIR_SKIPS_MAX` in a row for an incident: a unit
+            // flapping between the two reads is then repaired, and counted.
             Some(c)
-                if matches!(&c.transition, Transition::RestartUnit(u)
+                if self.repair_skips.get(&inc.target).map_or(0, |(_, n)| *n) < REPAIR_SKIPS_MAX
+                    && matches!(&c.transition, Transition::RestartUnit(u)
                     if matches!(s.status(u, defs), UnitStatus::Failed(_) | UnitStatus::Stopped)
-                        && self.started_since_read(u)) => {}
+                        && self.started_since_read(u)) =>
+            {
+                self.repair_skips.entry(inc.target.clone()).or_insert((inc.id, 0)).1 += 1;
+            }
             Some(c) => {
+                self.repair_skips.remove(&inc.target);
                 // Stopped cleanly rather than crashed: likely someone outside
                 // Planarian stopped it. Say how to make that stick.
                 if inc.attempts.is_empty()
