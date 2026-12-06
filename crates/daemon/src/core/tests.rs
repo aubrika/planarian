@@ -6145,6 +6145,32 @@ mod unmanaged_tools {
         assert!(r.core.unmanaged_carry.is_empty());
     }
 
+    /// The batch's extra units are this observation's pick only: once there
+    /// is nothing to pick (no unmanaged tool left, or too many for one
+    /// batch), the next batch carries the manifest's units alone, never the
+    /// last pick's (prop-auditor, #124).
+    #[test]
+    fn a_batch_with_nothing_to_pick_carries_only_the_manifest() {
+        let read_x = |r: &Rig| -> u64 {
+            r.fake.w().observe_counts.iter().filter(|(u, _)| u.name.starts_with("x@")).map(|(_, n)| *n).sum()
+        };
+        // No unmanaged tool left.
+        let (mut r, _) = rotating(3);
+        r.core.network_tools = Some(BTreeSet::new());
+        r.ticks(1);
+        assert!(r.core.unmanaged.is_empty(), "precondition");
+        r.fake.w().observe_counts.clear();
+        r.ticks(2);
+        assert_eq!(read_x(&r), 0, "the last pick rode in a later batch");
+        // Too many for one batch: asked apart, not in the batch.
+        let over = crate::hold::UNMANAGED_BATCH + 1;
+        let (mut r, _) = many(over);
+        r.ticks(8);
+        assert_eq!(latched(&r), over);
+        assert!(r.core.unmanaged_pick.is_none(), "precondition: nothing picked");
+        assert!(r.core.asm.extra.is_empty(), "the batch carries the manifest's units alone");
+    }
+
     /// The carry keeps protecting instances first, so the next pick, which
     /// takes as many as fit, reads them before the others; what is read
     /// leaves it.
