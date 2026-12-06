@@ -3135,6 +3135,66 @@ fn the_second_look_is_charged_to_the_shared_budget() {
     assert_eq!(r.core.residue_left, Millis(RESIDUE_LOOK_WAIT.0 - 1_000), "the look's read was not charged");
 }
 
+/// D32 (prop-auditor, #128): the second look is only for a target read down.
+/// A Degraded unit (systemd Active, a Readiness probe failing) is repaired
+/// in the very tick its incident appears, not skipped (its second look
+/// would read Active), and not after `REPAIR_SKIPS_MAX` skips either.
+#[test]
+fn a_degraded_unit_is_restarted_in_the_tick_its_incident_appears() {
+    let web = UnitId::service("gym-web");
+    let mut r = rig_with_network_tool(true, true);
+    r.ticks(3);
+    r.fake.w().blocked.insert(web.clone());
+    // Past the startup grace (a Degraded unit is not divergent within it).
+    let window = (planarian_incident::STARTUP_GRACE.0 / planarian_state::TICK.0) as u8 + 12;
+    let (mut opened, mut repaired) = (None, None);
+    for t in 1..=window {
+        r.ticks(1);
+        if opened.is_none() && r.core.incidents.active_for(&web).is_some() {
+            opened = Some(t);
+        }
+        if repaired.is_none() && restarts(&r) >= 1 {
+            repaired = Some(t);
+        }
+    }
+    assert!(matches!(r.status("service:gym-web"), UnitStatus::Degraded(_)), "precondition: Degraded");
+    assert!(opened.is_some(), "precondition: an incident opened");
+    assert_eq!(repaired, opened, "a Degraded unit's repair waited: {:?}", r.core.notices);
+}
+
+/// D32 (prop-auditor, #128): a unit read cleanly Stopped (a Security
+/// service's stop outside Planarian is a fault, §11, so repaired) and started
+/// by a person after the tick's read is not restarted either.
+#[test]
+fn a_unit_read_stopped_and_started_after_the_read_is_not_restarted() {
+    let run = |person: bool| {
+        let web = UnitId::service("gym-web");
+        let mut r = rig_with_network_tool(true, true);
+        {
+            let mut w = r.fake.w();
+            for g in w.gens.values_mut() {
+                if let Some(d) = g.eval.units.get_mut(&web) {
+                    d.sensitivity.security = true;
+                }
+            }
+            if let Some(d) = w.base_units.get_mut(&web) {
+                d.sensitivity.security = true;
+            }
+        }
+        r.ticks(3);
+        r.fake.w().stop_out_of_band(&web);
+        r.ticks(1);
+        assert!(matches!(r.status("service:gym-web"), UnitStatus::Stopped), "precondition: read Stopped");
+        if person {
+            r.fake.w().set_after_observe.insert(web.clone(), Observed::Active);
+        }
+        r.ticks(1);
+        restarts(&r)
+    };
+    assert_eq!(run(false), 1, "precondition: a Security unit's stop is repaired in that tick");
+    assert_eq!(run(true), 0, "restarted though a person had started it");
+}
+
 /// D32 (b): still down at the second look: repaired in that tick, as before.
 #[test]
 fn a_unit_still_down_at_the_second_look_is_restarted() {
