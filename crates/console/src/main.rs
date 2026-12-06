@@ -323,7 +323,7 @@ impl Console {
             .height(Fill)
             .into()
         });
-        let internal = r.nodes.iter().filter(|n| graph::is_internal(&n.unit)).count();
+        let internal = r.nodes.len() - graph::visible(r, false).len();
         let toggles = row![
             text(graph::summary(r, show_internal)).size(14),
             iced::widget::space::horizontal(),
@@ -361,14 +361,14 @@ impl Console {
                 let d = graph::detail(r, n);
                 let (action, explain) = if n.suppressed {
                     (
-                            button(text("Let it run again")).on_press(Message::LiftOverride(n.unit.clone())),
-                            "Planarian is leaving this unit exactly as it is. Press to let it repair and restart this unit again.".to_string(),
+                            button(text("Let Planarian repair it again")).on_press(Message::LiftOverride(n.unit.clone())),
+                            "Planarian is leaving this unit exactly as it is. Press to let it repair this unit again if it stops or fails (this does not start it by itself).".to_string(),
                         )
                 } else {
                     (
                         button(text("Stop repairing this unit")).on_press(Message::Suppress(n.unit.clone())),
                         format!(
-                            "Planarian will leave it exactly as it is, even if it stops or fails, until you undo this: press \"Let it run again\" here, or run `planarian release {}`.",
+                            "Planarian will leave it exactly as it is, even if it stops or fails, until you release it: press \"Let Planarian repair it again\" here, or run `planarian release {}`.",
                             n.unit
                         ),
                     )

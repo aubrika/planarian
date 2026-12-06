@@ -153,6 +153,15 @@ pub enum Tone {
 /// The words for a unit's state and its tone. A held unit says so.
 pub fn state(n: &GraphNode, held: bool) -> (String, Tone) {
     use UnitStatus as S;
+    if is_internal(&n.unit) {
+        // A hold helper is active exactly while it holds its unit's traffic.
+        return match &n.health {
+            S::Failed(_) => ("hold failed".to_string(), Tone::Bad),
+            S::Transitioning => ("hold starting or stopping".to_string(), Tone::Attention),
+            _ if n.observed.starts_with("Active") => ("holding its unit's traffic".to_string(), Tone::Bad),
+            _ => ("not holding".to_string(), Tone::Quiet),
+        };
+    }
     let (words, tone) = match &n.health {
         S::Failed(_) => ("failed", Tone::Bad),
         S::Overridden(d) => (
@@ -179,24 +188,47 @@ pub fn state(n: &GraphNode, held: bool) -> (String, Tone) {
     if held { (format!("{words} · traffic held"), Tone::Bad) } else { (words.to_string(), tone) }
 }
 
-/// At most `max` characters: the text itself when it fits, else its start and
-/// an ellipsis. Counted in characters, so it never cuts one in half.
-pub fn ellipsize(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
+/// An upper estimate of a glyph's width in ems for the console's font (Fira
+/// Sans): narrow letters and punctuation are cheap, `m`, `w`, `@` and anything
+/// outside ASCII are charged a full em, capitals 0.78. The canvas cannot
+/// measure text, so every estimate is on the generous side.
+pub fn glyph_em(c: char) -> f32 {
+    match c {
+        'i' | 'j' | 'l' | 't' | 'f' | 'r' | 'I' | '.' | ',' | ':' | ';' | '\'' | '!' | '|' | ' ' | '(' | ')' | '-'
+        | '/' => 0.42,
+        'm' | 'w' | 'M' | 'W' | '@' | '%' => 1.0,
+        c if !c.is_ascii() => 1.0,
+        c if c.is_uppercase() => 0.78,
+        _ => 0.62,
     }
-    let keep = max.saturating_sub(1);
-    let mut out: String = s.chars().take(keep).collect();
-    out.push('…');
-    out
 }
 
-/// How many characters of `size`-pixel text fit in `width` pixels. The
-/// canvas cannot measure text, so this is a conservative estimate: an average
-/// glyph in the console's font is about 0.5 em wide, and the estimate allows
-/// 0.62 em so that a run of wide letters (m, w) still stays inside its box.
-pub fn fit_chars(width: f32, size: f32) -> usize {
-    ((width / (size * 0.62)).floor() as usize).max(1)
+/// The estimated width of `s` in ems.
+pub fn text_em(s: &str) -> f32 {
+    s.chars().map(glyph_em).sum()
+}
+
+/// `s` itself when its estimated width at `size` pixels fits `width`, else the
+/// longest start of it that fits with an ellipsis after it. Never cuts a
+/// character in half, and the result's estimated width is within `width`
+/// (except that a box narrower than the ellipsis gets just the ellipsis).
+pub fn fit_text(s: &str, width: f32, size: f32) -> String {
+    let budget = width / size;
+    if text_em(s) <= budget {
+        return s.to_string();
+    }
+    let mut used = glyph_em('…');
+    let mut out = String::new();
+    for c in s.chars() {
+        let w = glyph_em(c);
+        if used + w > budget {
+            break;
+        }
+        used += w;
+        out.push(c);
+    }
+    out.push('…');
+    out
 }
 
 /// The diagonal strokes that hatch a box, each clipped to it: a segment
@@ -259,10 +291,27 @@ pub fn detail(r: &ConsoleReport, n: &GraphNode) -> Detail {
     Detail { title: l.title, id: l.id, state, lines, needs, needed_by }
 }
 
+/// The units the graph shows. Planarian's own hold helpers are hidden unless
+/// asked for, except the ones that are themselves in trouble (failed, unhealthy
+/// or changing) and any whose unit has no box of its own (an unmanaged network
+/// tool): those are the only place the problem or the hold can be seen.
+pub fn visible(r: &ConsoleReport, show_internal: bool) -> Vec<&GraphNode> {
+    let present: BTreeSet<&UnitId> = r.nodes.iter().map(|n| &n.unit).collect();
+    r.nodes
+        .iter()
+        .filter(|n| {
+            show_internal
+                || !is_internal(&n.unit)
+                || matches!(n.health, UnitStatus::Failed(_) | UnitStatus::Degraded(_) | UnitStatus::Transitioning)
+                || held_unit(&n.unit).is_none_or(|u| !present.contains(&u))
+        })
+        .collect()
+}
+
 /// One line for the top of the view.
 pub fn summary(r: &ConsoleReport, show_internal: bool) -> String {
     let held = held_units(r);
-    let shown: Vec<&GraphNode> = r.nodes.iter().filter(|n| show_internal || !is_internal(&n.unit)).collect();
+    let shown = visible(r, show_internal);
     let hidden = r.nodes.len() - shown.len();
     let running = shown.iter().filter(|n| state(n, false).1 == Tone::Good).count();
     let attention =
@@ -288,35 +337,9 @@ pub struct Placed {
 }
 
 /// Groups stacked down the page, each a labelled panel with its units in
-/// rows; inside a group, what others depend on comes first.
+/// rows, alphabetical by the title shown.
 pub fn layout(r: &ConsoleReport, show_internal: bool, width: f32) -> Placed {
-    let visible: Vec<&GraphNode> = r.nodes.iter().filter(|n| show_internal || !is_internal(&n.unit)).collect();
-    let in_view: BTreeSet<&UnitId> = visible.iter().map(|n| &n.unit).collect();
-    // Depth by longest chain of functional dependencies among the visible units.
-    let deps = |u: &UnitId| -> Vec<&UnitId> {
-        r.edges
-            .iter()
-            .filter(|e| {
-                &e.from == u && matches!(e.kind, EdgeKind::Requires | EdgeKind::Wants) && in_view.contains(&e.to)
-            })
-            .map(|e| &e.to)
-            .collect()
-    };
-    let mut depth: BTreeMap<&UnitId, usize> = visible.iter().map(|n| (&n.unit, 0)).collect();
-    for _ in 0..visible.len() {
-        let mut changed = false;
-        for n in &visible {
-            let d = deps(&n.unit).iter().filter_map(|t| depth.get(t).map(|d| d + 1)).max().unwrap_or(0);
-            let cur = depth.get_mut(&n.unit).expect("node");
-            if d > *cur && d <= visible.len() {
-                *cur = d;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+    let visible = visible(r, show_internal);
     let inner = (width - 2.0 * PAD).max(NODE.width);
     let per_row = (((inner + GAP) / (NODE.width + GAP)).floor() as usize).max(1);
     let mut out = Placed::default();
@@ -326,7 +349,7 @@ pub fn layout(r: &ConsoleReport, show_internal: bool, width: f32) -> Placed {
         if units.is_empty() {
             continue;
         }
-        units.sort_by_cached_key(|n| (depth[&n.unit], label(&n.unit).title.to_lowercase(), n.unit.clone()));
+        units.sort_by_cached_key(|n| (label(&n.unit).title.to_lowercase(), n.unit.clone()));
         let rows = units.len().div_ceil(per_row);
         let h = GROUP_HEAD + rows as f32 * (NODE.height + GAP) + PAD - GAP;
         out.groups.push((g, Rectangle::new(Point::new(0.0, y), Size::new(width.max(NODE.width + 2.0 * PAD), h))));
@@ -447,14 +470,13 @@ fn shape(f: &mut Frame, tone: Tone, c: Point, r: f32) {
     }
 }
 
-/// Text ellipsized to fit `width` pixels, drawn at `at`. The text cannot wrap
-/// onto a second line (`max_width` is the box), and what fits is chosen by
-/// [`fit_chars`], so it stays inside its box.
+/// Text ellipsized to fit `width` pixels, drawn at `at`. What fits is chosen
+/// by [`fit_text`]'s generous width estimate; `max_width` is left unbounded so
+/// the text never wraps onto the row below.
 fn fitted(f: &mut Frame, at: Point, width: f32, content: &str, size: f32, color: Color) {
     f.fill_text(Text {
-        content: ellipsize(content, fit_chars(width, size)),
+        content: fit_text(content, width, size),
         position: at,
-        max_width: width + 40.0,
         size: size.into(),
         color,
         ..Text::default()
@@ -697,29 +719,21 @@ mod tests {
     }
 
     #[test]
-    fn what_others_depend_on_leads_its_group() {
-        // app needs db, cache is only ordered: db (what others need) is placed
-        // before app; cache, ordered only, shares db's depth and sorts by name.
-        let r = report(
-            vec![node("app"), node("db"), node("cache")],
-            vec![
-                GraphEdge { from: UnitId::service("app"), to: UnitId::service("db"), kind: EdgeKind::Requires },
-                GraphEdge { from: UnitId::service("cache"), to: UnitId::service("app"), kind: EdgeKind::Ordering },
-            ],
-        );
+    fn a_group_is_alphabetical_by_the_title_shown() {
+        // Titles: "Bluetooth", "cron", "Root filesystem (/)"-style mapped names
+        // sort with the names they show, ignoring case.
+        let r = report(vec![node("cron"), node("bluetooth"), node("avahi-daemon"), node("Zeta")], vec![]);
         let p = layout(&r, false, 1000.0);
-        assert_eq!(p.nodes.len(), 3);
-        let at = |n: &str| p.nodes[&UnitId::service(n)];
-        assert!(
-            at("db").x > at("cache").x && at("db").x < at("app").x,
-            "cache, db (depth 0) then app (depth 1): {:?}",
-            p.nodes
-        );
+        let mut by_x: Vec<(&UnitId, f32)> = p.nodes.iter().map(|(u, r)| (u, r.x)).collect();
+        by_x.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let titles: Vec<String> = by_x.iter().map(|(u, _)| label(u).title).collect();
+        assert_eq!(titles, ["avahi-daemon", "Bluetooth", "cron", "Zeta"]);
     }
 
     #[test]
     fn hold_helpers_are_hidden_by_default_and_their_unit_says_it_is_held() {
         let r = report(vec![node("sshd"), node("tunnel"), hold("tunnel", true), hold("sshd", false)], vec![]);
+        // (An active helper whose unit has a box says so on that box.)
         let hidden = layout(&r, false, 900.0);
         assert!(hidden.nodes.keys().all(|u| !is_internal(u)), "internal helpers hidden: {:?}", hidden.nodes.keys());
         assert_eq!(hidden.nodes.len(), 2);
@@ -735,6 +749,29 @@ mod tests {
         assert!(summary(&r, false).contains("2 internal hidden"));
         // The hidden helpers' edges are not drawn either (no node to draw to).
         assert!(!hidden.nodes.contains_key(&UnitId::service("planarian-hold@tunnel")));
+    }
+
+    #[test]
+    fn a_helper_in_trouble_or_with_no_unit_box_is_shown_though_internal_units_are_hidden() {
+        let mut failed = hold("sshd", false);
+        failed.health = UnitStatus::Failed(planarian_schema::Reason::ExitCode(1));
+        failed.observed = "Failed: exit code 1".into();
+        let mut changing = hold("tunnel", false);
+        changing.health = UnitStatus::Transitioning;
+        // `ghost` is an unmanaged network tool: a hold, but no box for the tool.
+        let r = report(
+            vec![node("sshd"), node("tunnel"), node("web"), failed, changing, hold("ghost", true), hold("web", false)],
+            vec![],
+        );
+        let shown: BTreeSet<String> = visible(&r, false).iter().map(|n| n.unit.name.clone()).collect();
+        assert!(shown.contains("planarian-hold@sshd"), "a failed helper is shown: {shown:?}");
+        assert!(shown.contains("planarian-hold@tunnel"), "a changing helper is shown: {shown:?}");
+        assert!(shown.contains("planarian-hold@ghost"), "the only place a ghost's hold shows: {shown:?}");
+        assert!(!shown.contains("planarian-hold@web"), "an idle helper of a unit with a box stays hidden: {shown:?}");
+        // They count as needing a look, and the summary says what is still hidden.
+        assert!(summary(&r, false).contains("1 internal hidden"), "{}", summary(&r, false));
+        let (words, tone) = state(visible(&r, false).iter().find(|n| n.unit.name.ends_with("@ghost")).unwrap(), false);
+        assert_eq!((words.as_str(), tone), ("holding its unit's traffic", Tone::Bad));
     }
 
     #[test]
@@ -844,23 +881,28 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
 
-        /// A label never exceeds its box: at most `max` characters, the text
-        /// itself when it fits, an ellipsis when it was cut, and never a cut
-        /// character.
+        /// Fitted text never exceeds its box by the width estimate: the text
+        /// itself when it fits, else its start and an ellipsis, never a cut
+        /// character; wide letters are charged more than narrow ones, so a run
+        /// of `m`s is cut sooner than a run of `i`s.
         #[test]
-        fn an_ellipsized_label_fits_its_box(s in "\\PC{0,80}", max in 1usize..60) {
-            let e = ellipsize(&s, max);
-            prop_assert!(e.chars().count() <= max);
-            if s.chars().count() <= max {
+        fn fitted_text_stays_inside_its_box(s in "\\PC{0,80}", width in 4.0f32..260.0, size in 9.0f32..18.0) {
+            let e = fit_text(&s, width, size);
+            if text_em(&s) <= width / size {
                 prop_assert_eq!(&e, &s);
             } else {
                 prop_assert!(e.ends_with('…'));
                 prop_assert!(s.starts_with(e.trim_end_matches('…')));
+                if width / size >= glyph_em('…') {
+                    prop_assert!(text_em(&e) <= width / size + 0.001, "{e:?} is {} em in {} em", text_em(&e), width / size);
+                } else {
+                    prop_assert_eq!(&e, "…");
+                }
             }
         }
 
         /// The layout puts every visible unit in exactly one box inside the
-        /// width, boxes never overlap, hidden helpers never get one, and the
+        /// width, boxes never overlap, a hidden helper never gets one, and the
         /// height covers the last box.
         #[test]
         fn the_layout_places_each_visible_unit_once_without_overlap(
@@ -873,11 +915,14 @@ mod tests {
             nodes.extend(helpers.iter().map(|h| hold(h, true)));
             let r = report(nodes, vec![]);
             let p = layout(&r, show_internal, width);
-            let want = names.len() + if show_internal { helpers.len() } else { 0 };
-            prop_assert_eq!(p.nodes.len(), want);
-            for u in p.nodes.keys() {
-                prop_assert!(show_internal || !is_internal(u));
+            let shown: BTreeSet<UnitId> = visible(&r, show_internal).iter().map(|n| n.unit.clone()).collect();
+            prop_assert_eq!(p.nodes.keys().cloned().collect::<BTreeSet<_>>(), shown.clone());
+            for n in &r.nodes {
+                // A helper is placed only when shown (asked for, in trouble, or
+                // with no box for its unit); every other unit always is.
+                prop_assert!(shown.contains(&n.unit) || is_internal(&n.unit), "{:?} is hidden", n.unit);
             }
+            prop_assert!(show_internal || p.nodes.len() >= names.len());
             let min_w = NODE.width + 2.0 * PAD;
             let rects: Vec<&Rectangle> = p.nodes.values().collect();
             for (i, a) in rects.iter().enumerate() {
