@@ -16,5 +16,8 @@ planarian-ipc.workspace = true
 serde_json.workspace = true
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "canvas", "x11", "wayland", "fira-sans", "smol"] }
 
+[dev-dependencies]
+proptest.workspace = true
+
 [lints]
 workspace = true

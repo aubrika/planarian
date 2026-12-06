@@ -2344,6 +2344,7 @@ dependencies = [
  "iced",
  "planarian-ipc",
  "planarian-schema",
+ "proptest",
  "serde_json",
 ]
 
