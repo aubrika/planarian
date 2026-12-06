@@ -84,20 +84,53 @@ impl Ending {
     }
 }
 
+/// What `observe_many` read of the unit's restart count (`NRestarts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restarts {
+    /// This answer did not ask (one unit at a time, a user manager's unit, a
+    /// batch that failed as a whole): `auto_restarts` must be asked for it.
+    NotAsked,
+    /// Asked, and the answer could not be read: what `auto_restarts` gives
+    /// as `None`, never guessed and not asked again.
+    Unreadable,
+    Count(u32),
+}
+
+impl Restarts {
+    /// The count as `auto_restarts` gives it, if this answer asked.
+    pub fn asked(self) -> Option<Option<u32>> {
+        match self {
+            Restarts::NotAsked => None,
+            Restarts::Unreadable => Some(None),
+            Restarts::Count(n) => Some(Some(n)),
+        }
+    }
+}
+
+/// One unit's answer in `observe_many`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnitAnswer {
+    pub observed: Result<Observed, Outcome>,
+    /// How it last ended, only for a unit that is not running (`ended_by`).
+    pub ended: Option<Ending>,
+    pub restarts: Restarts,
+}
+
 pub trait UnitBackend {
     fn observe(&self, id: &UnitId) -> Result<Observed, Outcome>;
     /// `observe` for many units, with how a unit that is not running last
-    /// ended (`ended_by`), in `ids`' order: one command where the backend can
-    /// (the default asks one unit at a time). A unit whose answer could not
-    /// be read is an `Err`, never `Absent`.
-    fn observe_many(&self, ids: &[UnitId]) -> Vec<(Result<Observed, Outcome>, Option<Ending>)> {
+    /// ended (`ended_by`) and, where the same command can read it, its
+    /// restart count, in `ids`' order: one command where the backend can
+    /// (the default asks one unit at a time, and no restart count). A unit
+    /// whose answer could not be read is an `Err`, never `Absent`.
+    fn observe_many(&self, ids: &[UnitId]) -> Vec<UnitAnswer> {
         ids.iter()
             .map(|u| {
-                let o = self.observe(u);
-                let ended = matches!(o, Ok(Observed::Absent | Observed::Bound | Observed::Detected))
+                let observed = self.observe(u);
+                let ended = matches!(observed, Ok(Observed::Absent | Observed::Bound | Observed::Detected))
                     .then(|| self.ended_by(u))
                     .flatten();
-                (o, ended)
+                UnitAnswer { observed, ended, restarts: Restarts::NotAsked }
             })
             .collect()
     }
@@ -136,6 +169,15 @@ pub trait UnitBackend {
     /// default is that error: a backend without netwatch never waives a hold.
     fn protecting(&self, _tools: &[UnitId]) -> Result<BTreeSet<UnitId>, Outcome> {
         Err(Outcome::Unknown("no netwatch".into()))
+    }
+    /// The units netwatch holds a footprint for now (a plain network tool
+    /// always, a template's instance while it runs), so a new instance is
+    /// seen without listing systemd's units (D27). None when that cannot be
+    /// trusted to name every one: the watch is not attached, a change stands
+    /// unattributed, or the footprints cannot be read. The default is None: a
+    /// backend without netwatch lists every tick.
+    fn footprint_units(&self) -> Option<BTreeSet<UnitId>> {
+        None
     }
     fn list(&self) -> Result<Vec<UnitId>, Outcome>;
     /// Start an agent (§11, §16): the transient unit `planarian-agent-<name>`,
@@ -365,7 +407,17 @@ pub enum PowerSource {
 }
 
 pub trait SessionBackend {
+    /// A fresh read of the sessions (logind), every call.
     fn sessions(&self) -> Result<Vec<SessionInfo>, Outcome>;
+    /// A cheap fingerprint of what logind has recorded of its sessions,
+    /// without asking it: it changes when a session is created or removed,
+    /// and when logind rewrites a session's record (state, seat, active,
+    /// class, type; not IdleHint, which logind does not record). The state
+    /// asks `sessions` again only when it changes (D27). None when it cannot
+    /// be read; the default, so a backend without one is asked every tick.
+    fn sessions_fingerprint(&self) -> Option<u64> {
+        None
+    }
     fn power(&self) -> Option<PowerSource>;
     /// Whether a compositor runs in this session's own cgroup (§9); None if
     /// the backend cannot see.

@@ -66,6 +66,23 @@ pub const NEW_DECLARATIONS_FOR: Millis = Millis::secs(24 * 3600);
 
 /// How often the running daemon re-reads its journal's hash chain (I18).
 pub const CHAIN_CHECK_EVERY: Millis = Millis::secs(3600);
+/// `units` in their order, each once (a carried instance can also be the
+/// rotation's).
+fn dedup(units: impl IntoIterator<Item = UnitId>) -> Vec<UnitId> {
+    let mut seen = BTreeSet::new();
+    units.into_iter().filter(|u| seen.insert(u.clone())).collect()
+}
+
+/// What `pick_unmanaged` asked the batch to read: the tools, the unmanaged
+/// set they were chosen from, and the rotation's place (`start`, `take`).
+#[derive(Debug)]
+struct UnmanagedPick {
+    ids: Vec<UnitId>,
+    from: BTreeSet<UnitId>,
+    start: usize,
+    take: usize,
+}
+
 /// §12d: how long a tick waits for the host to confirm a hold the daemon
 /// asks for on a network tool's stop outside Planarian; past it the hold
 /// counts as held (fail closed) and its job goes on in the host.
@@ -315,6 +332,12 @@ pub struct Core<B: Backends + Clone, S: Store> {
     /// reached.
     unmanaged_latch: BTreeMap<UnitId, bool>,
     unmanaged_cursor: usize,
+    /// The unmanaged tools this observation's batch was asked to read (D27
+    /// fix 2b; `pick_unmanaged`), until `with_unmanaged` takes them.
+    unmanaged_pick: Option<UnmanagedPick>,
+    /// Found instances the unmanaged budget left unread, read first by the
+    /// next tick's pick (#124 review), protecting ones first.
+    unmanaged_carry: Vec<UnitId>,
     /// The last `list` of systemd's units for template instances, and when.
     unmanaged_listed: Option<(Timestamp, Option<Vec<UnitId>>)>,
     unmanaged_many_noted: bool,
@@ -524,6 +547,8 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             hold_deferred: BTreeSet::new(),
             unmanaged_latch: BTreeMap::new(),
             unmanaged_cursor: 0,
+            unmanaged_pick: None,
+            unmanaged_carry: Vec::new(),
             unmanaged_listed: None,
             unmanaged_many_noted: false,
             switch_window: None,
@@ -700,13 +725,40 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             }
         }
         let Some(tools) = self.network_tools.clone() else { return };
-        // `observe` runs several times a tick, and listing systemd's units is
-        // a command: once a tick is enough (a failed list stays failed that
-        // long, and keeps the previous instances).
+        // Listing systemd's units is a command, and it is what finds a
+        // template's instances. It runs at most once a tick (`observe` runs
+        // several times a tick; a failed list stays failed that long, and
+        // keeps the previous instances), and then only when one is due
+        // (D27, owner decision Dec 6; SPEC §12d SPEC-NETSEC-UNMANAGED):
+        // - every `UNMANAGED_LIST_EVERY` (12 ticks, 60 s);
+        // - when netwatch has a footprint for an instance of a template tool
+        //   that is neither unmanaged-known nor managed: a running instance
+        //   has a footprint whether it protects or not, so one is found
+        //   within a tick of starting, as by listing every tick;
+        // - every tick while netwatch cannot name every footprint (the watch
+        //   not attached, a change unattributed, the files unreadable): fail
+        //   closed, as before.
+        // The widened case, accepted by the owner: an instance that starts,
+        // protects and fails between two ticks, its footprint gone by the
+        // next read, is found (and, nothing being latched for it, held, fail
+        // closed) by the next due listing, up to 60 s later than by listing
+        // every tick.
         let now = self.b.clock().now();
         let listed = if tools.iter().any(|t| t.ends_with('@')) {
             match &self.unmanaged_listed {
                 Some((at, l)) if now.0 < at.0 + planarian_state::TICK.0 => l.clone(),
+                Some((at, l))
+                    if now.0 < at.0 + crate::hold::UNMANAGED_LIST_EVERY.0
+                        && self.b.units().footprint_units().is_some_and(|fp| {
+                            !fp.iter().any(|u| {
+                                crate::hold::instance_of_a_tool(u, &tools)
+                                    && !self.unmanaged.contains(u)
+                                    && !defs.contains_key(u)
+                            })
+                        }) =>
+                {
+                    l.clone()
+                }
                 _ => {
                     let l = self.b.units().list().ok();
                     self.unmanaged_listed = Some((now, l.clone()));
@@ -750,6 +802,7 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
         } else {
             self.cfg.exec.settings.max_tier
         };
+        self.pick_unmanaged(l.holds());
         let mut s = self.asm.observe(&self.b, &ctx);
         // §12d: what is held now, the journal's and the host's (fail closed:
         // either one holding is held).
@@ -1093,25 +1146,10 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
     /// holds nothing. A new run overwrites the latch.
     fn with_unmanaged(&mut self, s: &SystemState, defs: &UnitDefs) -> (SystemState, UnitDefs) {
         let (mut s, mut defs) = (s.clone(), defs.clone());
-        let standing = |me: &Self, u: &UnitId| {
-            s.holds.contains(u)
-                || me.hold_released.contains_key(u)
-                || me.release_unconfirmed.contains_key(u)
-                || me.lift_unconfirmed.contains_key(u)
-        };
-        let all: Vec<UnitId> = self.unmanaged.iter().cloned().collect();
-        let (must, rest): (Vec<UnitId>, Vec<UnitId>) = all.into_iter().partition(|u| standing(self, u));
-        // A plain tool's footprint is netwatch's own word whether it runs or
-        // not, so one reported protecting is looked at every tick; an
-        // instance's is gone when it stops, so its latch says.
-        let (every, rotate): (Vec<UnitId>, Vec<UnitId>) = rest.into_iter().partition(|u| {
-            self.unmanaged_latch.get(u) == Some(&true)
-                || (planarian_backend_netwatch::host::footprint_outlives_the_unit(u) && s.protecting.contains(u))
-        });
+        let (chosen, rotate) = self.select_unmanaged(&s.holds, &s.protecting);
         let take = rotate.len().min(crate::hold::UNMANAGED_OBSERVE_PER_TICK);
         let start = if rotate.is_empty() { 0 } else { self.unmanaged_cursor % rotate.len() };
         self.unmanaged_cursor = start + take;
-        let chosen: Vec<UnitId> = must.into_iter().chain(every).collect();
         if chosen.len() > crate::hold::UNMANAGED_MANY {
             if !std::mem::replace(&mut self.unmanaged_many_noted, true) {
                 self.notice(format!(
@@ -1122,23 +1160,204 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
         } else {
             self.unmanaged_many_noted = false;
         }
-        // The tools always looked at, in a few commands (a chunk is one
-        // `systemctl show`), then the rotation's, unless the first took the
-        // tick's whole budget for this work: managed observation and the
-        // holds that follow are not made to wait behind it.
+        // D27 fix 2b (owner decision, Dec 6): the tools were read in the
+        // tick's first batch, with the manifest's units, chosen from the
+        // previous tick's holds and netwatch reads (`pick_unmanaged`). Their
+        // answers are applied here; a tool that is standing or always looked
+        // at *now* but was not in that batch (a host hold that appeared this
+        // tick, a tool netwatch reports protecting now), and an instance
+        // found this tick (`refresh_unmanaged`'s trigger: each one netwatch
+        // counts as protecting, and at most `UNMANAGED_OBSERVE_PER_TICK` of
+        // the others a tick, the rest by the rotation), are read now, in
+        // a command of their own: on an idle tick there are none, and the
+        // tick is one `systemctl show`. What this changes: the batch's read
+        // can be earlier than the hold decision by what runs between (the
+        // residue rule and its second looks, at most `RESIDUE_LOOK_WAIT`, and
+        // the hourly chain check); a hold or a lift is re-read before it is
+        // made (`defer_or_let_off`, `running_now`), so a staler read only
+        // delays one, by at most a tick. OnFailure= is unchanged. If the
+        // batch read none of them (it failed as a whole, or they did not fit
+        // in one), they are asked as below, as before.
+        if let (Some(pick), Some(mut answers)) = (self.unmanaged_pick.take(), self.asm.take_extra_answers()) {
+            let read: Vec<UnitId> =
+                pick.ids.iter().filter(|u| self.unmanaged.contains(*u) && answers.contains_key(*u)).cloned().collect();
+            let results: Vec<planarian_schema::UnitAnswer> = read.iter().filter_map(|u| answers.remove(u)).collect();
+            self.apply_unmanaged(&mut s, &mut defs, &read, results);
+            // Instances found this tick: every one netwatch counts as
+            // protecting now (a protecting tool's stop must be held without
+            // waiting for the rotation; one with no footprint counts, fail
+            // closed), and at most the rotation's number of the others (a
+            // hundred that protect nothing appearing at once rotate in, as
+            // before: the cost a tick does not grow with them, #106).
+            let (protecting, others): (Vec<UnitId>, Vec<UnitId>) = self
+                .unmanaged
+                .difference(&pick.from)
+                .filter(|u| !chosen.contains(*u))
+                .cloned()
+                .partition(|u| s.protecting.contains(u));
+            let found: Vec<UnitId> = protecting
+                .into_iter()
+                .chain(others.into_iter().take(crate::hold::UNMANAGED_OBSERVE_PER_TICK))
+                .collect();
+            // The always-looked-at ones the batch missed, every one (as the
+            // old path reads them); then the found ones, a command at a time
+            // while the unmanaged budget lasts (#124 review: a hundred
+            // protecting instances with systemd slow are not four timeouts
+            // in one tick). What the budget leaves unread is carried into
+            // the next pick, protecting ones first, ahead of the rotation.
+            let t0 = self.b.clock().now();
+            let always: Vec<UnitId> = chosen.iter().filter(|u| !read.contains(*u)).cloned().collect();
+            for chunk in always.chunks(crate::hold::UNMANAGED_BATCH) {
+                self.observe_unmanaged(&mut s, &mut defs, chunk);
+            }
+            let found: Vec<UnitId> = found.into_iter().filter(|u| !read.contains(u) && !always.contains(u)).collect();
+            let mut unread: Vec<UnitId> = vec![];
+            for chunk in found.chunks(crate::hold::UNMANAGED_BATCH) {
+                if self.b.clock().now().0.saturating_sub(t0.0) >= crate::hold::UNMANAGED_BUDGET.0 {
+                    unread.extend_from_slice(chunk);
+                } else {
+                    self.observe_unmanaged(&mut s, &mut defs, chunk);
+                }
+            }
+            self.carry_forward(&read, unread, &s.protecting);
+            self.unmanaged_cursor = pick.start + pick.take;
+            return (s, defs);
+        }
+        // When the tools always looked at and the rotation's fit in one
+        // `systemctl show`, they are one command (D27: a command each was
+        // two of an idle tick's three). The budget below is between
+        // commands, so one command is the same reading. If that command
+        // fails as a whole, they are asked as below, so a unit of the
+        // rotation that `systemctl show` cannot handle blinds only the
+        // rotation, as it did. The budget's clock starts before it, so a
+        // combined command that failed (a hung systemd) is charged to the
+        // budget the rotation yields to: no more command time a tick than
+        // before the two were combined.
         let t0 = self.b.clock().now();
+        // Instances carried from an earlier tick go ahead of the rotation's.
+        let rot: Vec<UnitId> = dedup(
+            self.carried(&chosen, usize::MAX)
+                .into_iter()
+                .chain((0..take).map(|i| rotate[(start + i) % rotate.len()].clone())),
+        );
+        if chosen.len() + rot.len() <= crate::hold::UNMANAGED_BATCH {
+            let both: Vec<UnitId> = chosen.iter().cloned().chain(rot.iter().cloned()).collect();
+            let results = self.b.units().observe_many(&both);
+            let failed = both.len() > 1 && results.iter().all(|a| matches!(a.observed, Err(Outcome::Failed(_))));
+            if !failed {
+                self.apply_unmanaged(&mut s, &mut defs, &both, results);
+                self.carry_forward(&both, vec![], &s.protecting);
+                return (s, defs);
+            }
+        }
+        // Otherwise the tools always looked at, in a few commands (a chunk is
+        // one `systemctl show`), then the rotation's, unless the first took
+        // the tick's whole budget for this work: managed observation and the
+        // holds that follow are not made to wait behind it.
         for chunk in chosen.chunks(crate::hold::UNMANAGED_BATCH) {
             self.observe_unmanaged(&mut s, &mut defs, chunk);
         }
         let spent = self.b.clock().now().0.saturating_sub(t0.0);
         if spent < crate::hold::UNMANAGED_BUDGET.0 {
-            let pick: Vec<UnitId> = (0..take).map(|i| rotate[(start + i) % rotate.len()].clone()).collect();
-            self.observe_unmanaged(&mut s, &mut defs, &pick);
+            // A command at a time while the budget lasts; carried ones not
+            // reached stay carried.
+            let mut read: Vec<UnitId> = vec![];
+            for chunk in rot.chunks(crate::hold::UNMANAGED_BATCH) {
+                if !read.is_empty() && self.b.clock().now().0.saturating_sub(t0.0) >= crate::hold::UNMANAGED_BUDGET.0 {
+                    break;
+                }
+                self.observe_unmanaged(&mut s, &mut defs, chunk);
+                read.extend_from_slice(chunk);
+            }
+            self.carry_forward(&read, vec![], &s.protecting);
             self.unmanaged_cursor = start + take;
         } else {
             self.unmanaged_cursor = start;
         }
         (s, defs)
+    }
+
+    /// The unmanaged tools to look at, given the holds and netwatch's
+    /// `protecting` to go by: (always looked at, the rotation's candidates).
+    /// Always: those whose hold stands or is pending, and those seen running
+    /// whose latch says they protected traffic (or a plain tool netwatch
+    /// reports protecting: its footprint outlives the unit). The rest rotate.
+    fn select_unmanaged(&self, holds: &BTreeSet<UnitId>, protecting: &BTreeSet<UnitId>) -> (Vec<UnitId>, Vec<UnitId>) {
+        let standing = |u: &UnitId| {
+            holds.contains(u)
+                || self.hold_released.contains_key(u)
+                || self.release_unconfirmed.contains_key(u)
+                || self.lift_unconfirmed.contains_key(u)
+        };
+        let (must, rest): (Vec<UnitId>, Vec<UnitId>) = self.unmanaged.iter().cloned().partition(|u| standing(u));
+        // A plain tool's footprint is netwatch's own word whether it runs or
+        // not, so one reported protecting is looked at every tick; an
+        // instance's is gone when it stops, so its latch says.
+        let (every, rotate): (Vec<UnitId>, Vec<UnitId>) = rest.into_iter().partition(|u| {
+            self.unmanaged_latch.get(u) == Some(&true)
+                || (planarian_backend_netwatch::host::footprint_outlives_the_unit(u) && protecting.contains(u))
+        });
+        (must.into_iter().chain(every).collect(), rotate)
+    }
+
+    /// D27 fix 2b (owner decision, Dec 6): choose the unmanaged tools this
+    /// observation's batch reads with the manifest's units, before this
+    /// observation reads the holds and netwatch: from the journal's holds
+    /// (current), the previous observation's host holds and `protecting`,
+    /// and the unmanaged set as last refreshed. `with_unmanaged` reads, in a
+    /// command of its own, whatever this missed. The rotation's cursor moves
+    /// in `with_unmanaged`, once a tick, not here (an observation can run
+    /// several times a tick). None when the tools do not fit in one batch
+    /// (`UNMANAGED_BATCH`): they are then asked apart, as before.
+    fn pick_unmanaged(&mut self, journaled: BTreeSet<UnitId>) {
+        self.asm.extra.clear();
+        self.unmanaged_pick = None;
+        if self.unmanaged.is_empty() {
+            return;
+        }
+        let (mut holds, protecting) =
+            self.last.as_ref().map(|(s, _)| (s.holds.clone(), s.protecting.clone())).unwrap_or_default();
+        holds.extend(journaled);
+        let (chosen, rotate) = self.select_unmanaged(&holds, &protecting);
+        let take = rotate.len().min(crate::hold::UNMANAGED_OBSERVE_PER_TICK);
+        if chosen.len() + take > crate::hold::UNMANAGED_BATCH {
+            return;
+        }
+        let start = if rotate.is_empty() { 0 } else { self.unmanaged_cursor % rotate.len() };
+        // Instances carried from an earlier tick, as many as fit, ahead of
+        // the rotation's.
+        let carried = self.carried(&chosen, crate::hold::UNMANAGED_BATCH - chosen.len() - take);
+        let ids: Vec<UnitId> = dedup(
+            chosen.into_iter().chain(carried).chain((0..take).map(|i| rotate[(start + i) % rotate.len()].clone())),
+        );
+        self.asm.extra = ids.clone();
+        self.unmanaged_pick = Some(UnmanagedPick { ids, from: self.unmanaged.clone(), start, take });
+    }
+
+    /// Found instances carried from an earlier tick (`unmanaged_carry`, the
+    /// unmanaged budget having run out), still unmanaged and not among
+    /// `chosen`: at most `room`, protecting ones first (the carry's order).
+    fn carried(&self, chosen: &[UnitId], room: usize) -> Vec<UnitId> {
+        self.unmanaged_carry
+            .iter()
+            .filter(|u| self.unmanaged.contains(*u) && !chosen.contains(*u))
+            .take(room)
+            .cloned()
+            .collect()
+    }
+
+    /// The carry after a tick's reads: what was `read` leaves it, what the
+    /// budget left `unread` joins it, and protecting ones go first.
+    fn carry_forward(&mut self, read: &[UnitId], unread: Vec<UnitId>, protecting: &BTreeSet<UnitId>) {
+        let mut carry: Vec<UnitId> = std::mem::take(&mut self.unmanaged_carry)
+            .into_iter()
+            .chain(unread)
+            .filter(|u| !read.contains(u) && self.unmanaged.contains(u))
+            .collect();
+        let mut seen = BTreeSet::new();
+        carry.retain(|u| seen.insert(u.clone()));
+        carry.sort_by_key(|u| !protecting.contains(u));
+        self.unmanaged_carry = carry;
     }
 
     /// Observe `units` in one backend call and put each in `s` and `defs`,
@@ -1148,7 +1367,19 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             return;
         }
         let results = self.b.units().observe_many(units);
-        for (u, (observed, ended)) in units.iter().zip(results) {
+        self.apply_unmanaged(s, defs, units, results);
+    }
+
+    /// Put `observe_many`'s answers for `units` in `s` and `defs`, updating
+    /// latches (`observe_unmanaged`).
+    fn apply_unmanaged(
+        &mut self,
+        s: &mut SystemState,
+        defs: &mut UnitDefs,
+        units: &[UnitId],
+        results: Vec<planarian_schema::UnitAnswer>,
+    ) {
+        for (u, planarian_schema::UnitAnswer { observed, ended, .. }) in units.iter().zip(results) {
             let held = s.holds.contains(u);
             let observed = match observed {
                 Ok(raw) => {
@@ -1972,10 +2203,12 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
         let host_held = self.b.units().held();
         let mut tried_hold = false;
         let in_switch = self.in_switch_window(now);
-        // Restart counts of the Security services, asked in one command and
-        // not for hold units: a `systemctl` process each, every tick, for
-        // every network tool instance there is, broke the idle budget (SPEC
-        // §21, D27).
+        // Restart counts of the Security services, not for hold units: a
+        // `systemctl` process each, every tick, for every network tool
+        // instance there is, broke the idle budget (SPEC §21, D27). This
+        // observation's batched command read them (`Assembler::restarts_of`,
+        // this observation's only); the ones it did not read are asked in
+        // one command.
         let counted: Vec<UnitId> = defs
             .iter()
             .filter(|(u, d)| {
@@ -1985,12 +2218,20 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             })
             .map(|(u, _)| u.clone())
             .collect();
-        let counts: BTreeMap<UnitId, Option<u32>> = if counted.is_empty() {
-            BTreeMap::new()
-        } else {
-            let asked = self.b.units().auto_restarts_many(&counted);
-            counted.into_iter().zip(asked).collect()
-        };
+        let mut counts: BTreeMap<UnitId, Option<u32>> = BTreeMap::new();
+        let mut ask: Vec<UnitId> = vec![];
+        for u in counted {
+            match self.asm.restarts_of(&u).asked() {
+                Some(n) => {
+                    counts.insert(u, n);
+                }
+                None => ask.push(u),
+            }
+        }
+        if !ask.is_empty() {
+            let asked = self.b.units().auto_restarts_many(&ask);
+            counts.extend(ask.into_iter().zip(asked));
+        }
         for (u, def) in defs {
             let st = s.status(u, defs);
             // A Security unit killed by a termination signal that systemd

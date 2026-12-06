@@ -425,9 +425,10 @@ fn a_tick_asks_systemd_about_all_the_units_in_one_command() {
     assert!(defs.contains_key(&web));
 }
 
-/// A tick lists logind's sessions once (`loginctl list-sessions` is a process
-/// each; `foreground` listed them again): the foreground check works on the
-/// sessions the tick has.
+/// A tick lists logind's sessions at most once (`loginctl list-sessions` is
+/// a process each; `foreground` listed them again), and, since D27, not at
+/// all while their fingerprint stands (fail closed: once a tick while it
+/// cannot be read); the foreground check works on the sessions the tick has.
 #[test]
 fn a_tick_lists_the_sessions_once() {
     let (fake, mut a) = rig();
@@ -436,7 +437,13 @@ fn a_tick_lists_the_sessions_once() {
     for _ in 0..5 {
         tick(&fake, &mut a);
     }
-    assert_eq!(fake.w().session_lists, 5, "one listing a tick");
+    assert_eq!(fake.w().session_lists, 0, "nothing changed: no listing");
+    fake.w().session_dir_unreadable = true;
+    for _ in 0..5 {
+        tick(&fake, &mut a);
+    }
+    assert_eq!(fake.w().session_lists, 5, "fingerprint unreadable: one listing a tick");
+    fake.w().session_dir_unreadable = false;
     // The foreground check still sees a live session's foreground work.
     fake.w().sessions.push(SessionInfo {
         id: "c1".into(),
@@ -609,4 +616,196 @@ fn a_single_failing_unit_is_not_asked_a_second_time() {
         (w.observe_single_calls, w.observe_many_calls)
     };
     assert_eq!((single, many), (0, 1), "the one unit is asked once, in the batch");
+}
+
+fn session(id: &str, active: bool, idle: bool) -> SessionInfo {
+    SessionInfo {
+        id: id.into(),
+        uid: 1000,
+        class: "user".into(),
+        seat: Some("seat0".into()),
+        remote: false,
+        active,
+        idle,
+        created: Timestamp(0),
+    }
+}
+
+/// D27 (owner decision, Dec 6): what logind records in its session files is
+/// in the state within a tick, as when it was read every tick: a session
+/// that appears, one that becomes or stops being Active (logind's
+/// `seat_set_active` rewrites both sessions' files), one that goes. Each
+/// costs one read, and a tick with no change costs none.
+#[test]
+fn what_logind_records_of_a_session_is_seen_within_a_tick() {
+    let (fake, mut a) = rig();
+    tick(&fake, &mut a);
+    let lists = |fake: &planarian_fake::Fake| fake.w().session_lists;
+    let before = lists(&fake);
+    fake.w().sessions.push(session("s1", false, false));
+    tick(&fake, &mut a);
+    assert_eq!(a.sessions.iter().map(|s| (s.id.as_str(), s.active)).collect::<Vec<_>>(), vec![("s1", false)]);
+    fake.w().sessions[0].active = true;
+    tick(&fake, &mut a);
+    assert!(a.sessions[0].active, "became Active: seen within a tick");
+    tick(&fake, &mut a);
+    fake.w().sessions[0].active = false;
+    tick(&fake, &mut a);
+    assert!(!a.sessions[0].active, "lost Active: seen within a tick");
+    fake.w().sessions.clear();
+    tick(&fake, &mut a);
+    assert!(a.sessions.is_empty(), "the session went: seen within a tick");
+    assert_eq!(lists(&fake) - before, 4, "one read per change, none for the tick without one");
+}
+
+/// D27: IdleHint is not in logind's files, so the state's copy of it is read
+/// again only by the forced refresh: within `SESSIONS_REFRESH_EVERY` (12
+/// ticks), never later. (The activation window reads it itself, fresh.)
+#[test]
+fn idle_is_seen_by_the_forced_refresh_within_twelve_ticks() {
+    let (fake, mut a) = rig();
+    tick(&fake, &mut a);
+    // A change logind records: this tick reads the sessions.
+    fake.w().sessions.push(session("s1", true, false));
+    let before = fake.w().session_lists;
+    tick(&fake, &mut a);
+    assert_eq!(fake.w().session_lists - before, 1, "precondition: the reading tick");
+    // IdleHint, right after the read: seen by the forced refresh exactly
+    // `SESSIONS_REFRESH_EVERY` (12 ticks) later, not a tick sooner or later
+    // (prop-auditor, #124: `>` for `>=`, or a bound of 13, must fail).
+    fake.w().sessions[0].idle = true;
+    let mut seen = None;
+    for t in 1..=14 {
+        tick(&fake, &mut a);
+        if a.sessions[0].idle {
+            seen = Some(t);
+            break;
+        }
+    }
+    assert_eq!(SESSIONS_REFRESH_EVERY.0 / TICK.0, 12);
+    assert_eq!(seen, Some(12), "idle first seen on the twelfth tick after the read");
+}
+
+/// The fingerprint is taken before the read, so a change that lands after
+/// the read (or between the stat and the read) is read on the next tick;
+/// taken after the read, it would already include the change and hide it
+/// until the forced refresh (prop-auditor, #124).
+#[test]
+fn a_change_that_lands_during_the_read_is_read_on_the_next_tick() {
+    let (fake, mut a) = rig();
+    tick(&fake, &mut a);
+    fake.w().sessions.push(session("s1", false, false));
+    // The read sees s1 inactive; just after it, s1 becomes Active.
+    fake.w().sessions_after_read = Some(vec![session("s1", true, false)]);
+    tick(&fake, &mut a);
+    assert!(!a.sessions[0].active, "precondition: the read came before the change");
+    tick(&fake, &mut a);
+    assert!(a.sessions[0].active, "the change is read on the next tick");
+}
+
+/// D27, fail closed: a failed read leaves no stale list and is tried again
+/// on the next tick, whatever the fingerprint says.
+#[test]
+fn a_failed_session_read_is_tried_again_every_tick() {
+    let (fake, mut a) = rig();
+    fake.w().sessions.push(session("s1", true, false));
+    tick(&fake, &mut a);
+    assert_eq!(a.sessions.len(), 1);
+    // The next due read fails (a change, and logind does not answer).
+    fake.w().sessions_fail = true;
+    fake.w().sessions[0].active = false;
+    tick(&fake, &mut a);
+    assert!(a.sessions.is_empty(), "a failed read is no sessions, as before (never the last list)");
+    let before = fake.w().session_lists;
+    tick(&fake, &mut a);
+    tick(&fake, &mut a);
+    assert_eq!(fake.w().session_lists - before, 2, "tried every tick while it fails");
+    fake.w().sessions_fail = false;
+    tick(&fake, &mut a);
+    assert_eq!(a.sessions.len(), 1);
+    let before = fake.w().session_lists;
+    tick(&fake, &mut a);
+    assert_eq!(fake.w().session_lists - before, 0, "read again: back to the fingerprint");
+}
+
+/// D27 fix 2b: units outside the manifest (`extra`) ride in the manifest's
+/// one command, and their answers are kept for the caller, once.
+#[test]
+fn extra_units_ride_in_the_manifest_s_batch() {
+    let (fake, mut a) = rig();
+    tick(&fake, &mut a);
+    let vpn = UnitId::service("some-vpn");
+    {
+        let mut w = fake.w();
+        let now = w.now;
+        w.units.insert(vpn.clone(), planarian_fake::UnitSim::active(now));
+        w.observe_many_calls = 0;
+    }
+    a.extra = vec![vpn.clone()];
+    tick(&fake, &mut a);
+    assert_eq!(fake.w().observe_many_calls, 1, "one command for the manifest and the extra");
+    let got = a.take_extra_answers().expect("answered");
+    assert_eq!(got.get(&vpn).map(|x| x.observed.clone()), Some(Ok(Observed::Active)));
+    assert!(a.take_extra_answers().is_none(), "taken once");
+    // Answered but not taken, then a batch that fails as a whole: the old
+    // answers are not handed out as this observation's.
+    tick(&fake, &mut a);
+    fake.w().batch_poison.insert(vpn.clone());
+    tick(&fake, &mut a);
+    assert!(a.take_extra_answers().is_none(), "a previous observation's answers were kept");
+}
+
+/// D27 fix 2b: an extra unit that makes the batch fail as a whole does not
+/// blind the manifest: its units are asked again without the extras (one
+/// more command), read as before, and the extras are left to the caller.
+#[test]
+fn an_extra_unit_that_fails_the_batch_does_not_blind_the_manifest() {
+    let (fake, mut a) = rig();
+    let (before, _) = tick(&fake, &mut a);
+    let bad = UnitId::service("some-vpn");
+    {
+        let mut w = fake.w();
+        w.batch_poison.insert(bad.clone());
+        w.observe_many_calls = 0;
+        w.observe_single_calls = 0;
+    }
+    a.extra = vec![bad];
+    let (s, _) = tick(&fake, &mut a);
+    assert_eq!(fake.w().observe_many_calls, 2, "the batch, then the manifest alone");
+    assert_eq!(fake.w().observe_single_calls, 0, "no unit asked alone");
+    assert!(a.take_extra_answers().is_none(), "the extras are the caller's to ask");
+    for (u, (o, _)) in &before.units {
+        assert_eq!(s.units.get(u).map(|x| &x.0), Some(o), "{u}: read as before");
+    }
+}
+
+/// #124 review: a hung systemd (every command fails as a whole after its
+/// timeout) costs a tick no more with the daemon's extra units in the batch
+/// than without them (at 77b1485): the manifest's re-ask without the extras
+/// is charged to `BATCH_FALLBACK_BUDGET`, so it replaces the one single call
+/// that budget allowed, and does not add to it (D28: about 20 s).
+#[test]
+fn a_hung_systemd_costs_no_more_with_extra_units_in_the_batch() {
+    let cost = |extras: bool| {
+        let (fake, mut a) = rig();
+        tick(&fake, &mut a);
+        tick(&fake, &mut a);
+        let vpn = UnitId::service("some-vpn");
+        {
+            let mut w = fake.w();
+            let now = w.now;
+            w.units.insert(vpn.clone(), planarian_fake::UnitSim::active(now));
+            // A manifest unit fails the batch every time, and every command
+            // takes the query timeout: systemd hung, as far as a tick sees.
+            w.batch_poison.insert(UnitId::service("gym-web"));
+            w.command_cost = Millis::secs(10);
+        }
+        a.extra = if extras { vec![vpn] } else { vec![] };
+        let t0 = fake.w().now;
+        tick(&fake, &mut a);
+        fake.w().now.0 - t0.0 - TICK.0
+    };
+    let (without, with) = (cost(false), cost(true));
+    assert_eq!(without, 20_000, "precondition: the batch and one single call (D28)");
+    assert!(with <= without, "a hung systemd costs {with} ms with extras, {without} ms without");
 }

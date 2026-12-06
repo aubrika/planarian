@@ -251,6 +251,15 @@ pub struct World {
     pub batch_poison: BTreeSet<UnitId>,
     /// How many times the sessions were listed (`loginctl list-sessions`, a process each on the real backend).
     pub session_lists: u64,
+    /// How many times `sessions_fingerprint` was asked.
+    pub session_fingerprints: u64,
+    /// `sessions_fingerprint` cannot read logind's session directory.
+    pub session_dir_unreadable: bool,
+    /// `sessions` fails (logind does not answer).
+    pub sessions_fail: bool,
+    /// The sessions as they become just after the next `sessions` read (a
+    /// change that lands while it runs).
+    pub sessions_after_read: Option<Vec<SessionInfo>>,
     /// What a systemd command (`list`, `observe`, `ended_by`, one
     /// `observe_many`) costs, charged to the fake clock as the real ones are.
     pub command_cost: Millis,
@@ -289,6 +298,15 @@ pub struct World {
     /// The footprint files cannot be read (`UnitBackend::protecting` is an
     /// `Err`): the daemon counts every network tool as protecting.
     pub protecting_unreadable: bool,
+    /// `footprint_units` says None (the watch not attached, or a change
+    /// unattributed) while the rest of netwatch reads normally.
+    pub footprints_untrusted: bool,
+    /// How many times `footprint_units` was asked.
+    pub footprint_reads: u64,
+    /// netwatch died or wedged: its last `.watch` still says attached, but
+    /// stale (`footprint_units` only; the hold's own reads are scripted
+    /// apart).
+    pub netwatch_heartbeat_stale: bool,
     /// A hold's start takes this long (a slow or stuck `systemctl start`):
     /// every hold call gives up after its wait, the fake clock advanced by
     /// that much, and the hold lands later, as systemd's job would.
@@ -909,6 +927,27 @@ impl UnitBackend for Fake {
 
     /// §12d: the scripted footprints (`footprint_view`), read as the Linux
     /// side reads the files.
+    fn footprint_units(&self) -> Option<BTreeSet<UnitId>> {
+        // As the real one reads netwatch's files: every system service that
+        // has a footprint now (a template instance only while it runs).
+        let units: Vec<UnitId> = {
+            let mut w = self.w();
+            w.footprint_reads += 1;
+            if w.protecting_unreadable || w.footprints_untrusted {
+                return None;
+            }
+            w.units.keys().filter(|u| u.kind == UnitKind::Service && u.scope == Scope::System).cloned().collect()
+        };
+        let mut view = self.footprint_view(&units);
+        let now = self.w().now.0 / 1000;
+        if self.w().netwatch_heartbeat_stale {
+            view.watch = planarian_backend_netwatch::WatchState::Attached {
+                at: now.saturating_sub(planarian_backend_netwatch::FRESH_SECS + 1),
+            };
+        }
+        view.names_every_footprint(now).then(|| view.units.keys().map(|n| UnitId::service(n)).collect())
+    }
+
     fn protecting(&self, tools: &[UnitId]) -> Result<BTreeSet<UnitId>, Outcome> {
         if self.w().protecting_unreadable {
             return Err(Outcome::Unknown("the footprint files cannot be read (scripted)".into()));
@@ -933,30 +972,44 @@ impl UnitBackend for Fake {
         Ok(seen)
     }
 
-    fn observe_many(&self, ids: &[UnitId]) -> Vec<(Result<Observed, Outcome>, Option<Ending>)> {
-        // One command for all of them.
+    fn observe_many(&self, ids: &[UnitId]) -> Vec<UnitAnswer> {
+        // One command for all of them, restart counts included (as the real
+        // backend's one `systemctl show` reads `NRestarts`); a batch that
+        // fails as a whole read none of them.
         let mut w = self.w();
         w.observe_many_calls += 1;
         w.now = Timestamp(w.now.0 + w.command_cost.0);
         if ids.iter().any(|id| w.batch_poison.contains(id)) {
             return ids
                 .iter()
-                .map(|_| (Err(Outcome::Failed("systemctl show failed as a whole (scripted)".into())), None))
+                .map(|_| UnitAnswer {
+                    observed: Err(Outcome::Failed("systemctl show failed as a whole (scripted)".into())),
+                    ended: None,
+                    restarts: Restarts::NotAsked,
+                })
                 .collect();
         }
         ids.iter()
             .map(|id| {
                 *w.observe_counts.entry(id.clone()).or_default() += 1;
                 if w.observe_fails.contains(id) {
-                    return (Err(Outcome::Unknown("cannot observe it (scripted)".into())), None);
+                    return UnitAnswer {
+                        observed: Err(Outcome::Unknown("cannot observe it (scripted)".into())),
+                        ended: None,
+                        restarts: Restarts::Unreadable,
+                    };
                 }
                 let sim = w.units.get(&World::key(id));
                 let observed = sim.map(|s| s.observed.clone()).unwrap_or(Observed::Absent);
                 let ended = matches!(observed, Observed::Absent | Observed::Bound | Observed::Detected)
                     .then(|| sim.and_then(|s| s.ended))
                     .flatten();
+                let restarts = match sim.map(|s| s.auto_restarts) {
+                    Some(n) if !w.auto_restarts_fails.contains(id) => Restarts::Count(n),
+                    _ => Restarts::Unreadable,
+                };
                 w.after_observe(id);
-                (Ok(observed), ended)
+                UnitAnswer { observed: Ok(observed), ended, restarts }
             })
             .collect()
     }
@@ -1622,7 +1675,30 @@ impl SessionBackend for Fake {
     fn sessions(&self) -> Result<Vec<SessionInfo>, Outcome> {
         let mut w = self.w();
         w.session_lists += 1;
-        Ok(w.sessions.clone())
+        if w.sessions_fail {
+            return Err(Outcome::Failed("loginctl list-sessions failed (scripted)".into()));
+        }
+        let read = w.sessions.clone();
+        if let Some(next) = w.sessions_after_read.take() {
+            w.sessions = next;
+        }
+        Ok(read)
+    }
+
+    fn sessions_fingerprint(&self) -> Option<u64> {
+        // As logind's session files record them: everything but `idle`
+        // (IdleHint is announced on D-Bus, never written to the file).
+        use std::hash::{Hash, Hasher};
+        let mut w = self.w();
+        w.session_fingerprints += 1;
+        if w.session_dir_unreadable {
+            return None;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for x in &w.sessions {
+            (&x.id, x.uid, &x.class, &x.seat, x.remote, x.created, x.active).hash(&mut h);
+        }
+        Some(h.finish())
     }
 
     fn compositor_running(&self, s: &SessionInfo) -> Option<bool> {

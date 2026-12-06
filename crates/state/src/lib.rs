@@ -15,7 +15,7 @@
 use planarian_schema::{
     Backends, Cadence, Clock, Condition, Disruption, DriverRef, Evidence, GenerationBackend, GenerationId, Hash,
     InventoryBackend, Millis, Observed, Override, PowerSource, ProbeBackend, ProbeCost, ProbeDef, ProbeId, ProbeKind,
-    ProbeOrigin, ProbeResult, ProbeRole, Reason, Scope, SessionBackend, SessionInfo, SystemState, Timestamp,
+    ProbeOrigin, ProbeResult, ProbeRole, Reason, Restarts, Scope, SessionBackend, SessionInfo, SystemState, Timestamp,
     UnitBackend, UnitDef, UnitDefs, UnitId, UnitKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,6 +24,12 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const QUIET_INTERVAL: Millis = Millis::secs(60);
 
 pub const TICK: Millis = Millis::secs(5);
+
+/// At most this long between two reads of logind's sessions while their
+/// fingerprint stands still (D27, owner decision Dec 6): it bounds how stale
+/// what logind does not record in its files (IdleHint) can be in the state.
+/// The activation-window decision (§12f) reads them itself, fresh.
+pub const SESSIONS_REFRESH_EVERY: Millis = Millis(12 * TICK.0);
 pub const MIN_STALE: Millis = Millis::secs(30);
 pub const HARDWARE_CADENCE: Millis = Millis::secs(60);
 pub const HARDWARE_CADENCE_BATTERY: Millis = Millis::secs(300);
@@ -34,7 +40,9 @@ pub const TICK_BUDGET: Millis = Millis(500);
 /// much of the fallback is spent: the units not reached stay `Unknown`. The
 /// budget bounds the number of calls, not the last one: with systemd hung a
 /// tick costs about 20 s (the batch's 10 s timeout, plus one single call of up
-/// to 10 s started inside the budget), not a timeout per unit; a persistent bad
+/// to 10 s started inside the budget; or, when the daemon's unmanaged tools
+/// ride in the batch, the manifest's re-ask without them, charged to this
+/// budget, and no single call), not a timeout per unit; a persistent bad
 /// name costs N + 1 processes a tick (the batch and each unit alone) for as long
 /// as it lasts.
 pub const BATCH_FALLBACK_BUDGET: Millis = Millis::secs(5);
@@ -89,6 +97,23 @@ pub struct Assembler {
     /// The last tick over budget, if the daemon has not reported it yet:
     /// how long it took and the probes that ran in it (P9).
     pub slow_tick: Option<(Millis, Vec<String>)>,
+    /// The restart counts (`NRestarts`) the last `observe`'s batched command
+    /// read, by unit: emptied at the start of every `observe`, so a count is
+    /// only ever this observation's (a unit whose batch failed this time has
+    /// none, and is asked on its own, never given the last one's).
+    restarts: BTreeMap<UnitId, Restarts>,
+    /// When `sessions` was last read from logind, and the fingerprint taken
+    /// just before that read; None when the next `observe` must read them
+    /// (never read, the fingerprint unreadable, or the read failed).
+    sessions_read: Option<(Timestamp, u64)>,
+    /// System units outside the manifest that the caller wants read in the
+    /// same batched command as the manifest's (the daemon's unmanaged network
+    /// tools, D27 fix 2b): set before `observe`, answered in `extra_answers`.
+    pub extra: Vec<UnitId>,
+    /// Their answers from this observation's batch, or None if it read none
+    /// of them (none asked, or the batch failed as a whole: then the caller
+    /// asks them itself). Emptied at the start of every `observe`.
+    extra_answers: Option<BTreeMap<UnitId, planarian_schema::UnitAnswer>>,
 }
 
 impl Assembler {
@@ -287,30 +312,69 @@ impl Assembler {
     /// What systemd says of these units: one command for the system units
     /// (`observe_many`), the others (a user manager's) one at a time. A unit
     /// whose answer could not be read is `Unknown`, never guessed.
-    fn observe_in_systemd<B: Backends>(&self, b: &B, ids: &[UnitId]) -> BTreeMap<UnitId, Observed> {
+    fn observe_in_systemd<B: Backends>(&mut self, b: &B, ids: &[UnitId]) -> BTreeMap<UnitId, Observed> {
+        self.restarts.clear();
+        self.extra_answers = None;
         let mut out = BTreeMap::new();
         let (system, other): (Vec<&UnitId>, Vec<&UnitId>) = ids.iter().partition(|u| u.scope == Scope::System);
         let since = b.clock().now();
         let unknown = |e: planarian_schema::Outcome| Observed::Unknown { since, reason: format!("backend: {e:?}") };
-        if !system.is_empty() {
-            let ids: Vec<UnitId> = system.into_iter().cloned().collect();
-            let answers = b.units().observe_many(&ids);
+        let ids: Vec<UnitId> = system.into_iter().cloned().collect();
+        // The caller's extra units ride in the same command (D27 fix 2b).
+        let extra: Vec<UnitId> = self
+            .extra
+            .iter()
+            .filter(|u| u.scope == Scope::System && !ids.contains(u))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let failed_whole = |answers: &[planarian_schema::UnitAnswer]| {
+            answers.len() > 1 && answers.iter().all(|a| matches!(a.observed, Err(planarian_schema::Outcome::Failed(_))))
+        };
+        // The fallback's budget starts before any re-ask, so a hung systemd
+        // costs a tick what it did before the extras rode in the batch.
+        let mut started = None;
+        let mut answers = if ids.is_empty() && extra.is_empty() {
+            vec![]
+        } else {
+            let all: Vec<UnitId> = ids.iter().chain(&extra).cloned().collect();
+            b.units().observe_many(&all)
+        };
+        if !extra.is_empty() {
+            if failed_whole(&answers) {
+                // An extra unit `systemctl show` cannot handle must not blind
+                // the manifest: the manifest's units are asked again without
+                // them, and the caller asks its own (`extra_answers` None).
+                // The re-ask is charged to `BATCH_FALLBACK_BUDGET`: if systemd
+                // is hung (a timeout or a bus error fails the batch as a whole
+                // too), it spends the budget and no unit is then asked alone,
+                // so the tick costs the batch's timeout and one more, as
+                // before (D28).
+                started = Some(b.clock().now());
+                answers = if ids.is_empty() { vec![] } else { b.units().observe_many(&ids) };
+            } else {
+                let theirs = answers.split_off(ids.len());
+                self.extra_answers = Some(extra.into_iter().zip(theirs).collect());
+            }
+        }
+        if !ids.is_empty() {
             // The command itself failed (every unit's answer is `Failed`; a
             // name the output does not account for is `Unknown` for that name
             // alone): one bad unit or a timeout must not blind the whole
             // manifest, so each is asked alone, within `BATCH_FALLBACK_BUDGET`.
-            let batch_failed =
-                ids.len() > 1 && answers.iter().all(|(r, _)| matches!(r, Err(planarian_schema::Outcome::Failed(_))));
-            if batch_failed {
-                let started = b.clock().now();
-                for (id, (first, _)) in ids.iter().zip(answers) {
+            if failed_whole(&answers) {
+                // (The one-at-a-time answers read no restart count.)
+                let started = started.unwrap_or_else(|| b.clock().now());
+                for (id, first) in ids.iter().zip(answers) {
                     let spent = b.clock().now().0.saturating_sub(started.0);
-                    let r = if spent < BATCH_FALLBACK_BUDGET.0 { b.units().observe(id) } else { first };
+                    let r = if spent < BATCH_FALLBACK_BUDGET.0 { b.units().observe(id) } else { first.observed };
                     out.insert(id.clone(), r.unwrap_or_else(unknown));
                 }
             } else {
-                for (id, (r, _)) in ids.iter().zip(answers) {
-                    out.insert(id.clone(), r.unwrap_or_else(unknown));
+                for (id, a) in ids.iter().zip(answers) {
+                    self.restarts.insert(id.clone(), a.restarts);
+                    out.insert(id.clone(), a.observed.unwrap_or_else(unknown));
                 }
             }
         }
@@ -318,6 +382,19 @@ impl Assembler {
             out.insert(id.clone(), b.units().observe(id).unwrap_or_else(unknown));
         }
         out
+    }
+
+    /// The answers this observation's batch gave for `extra`, taken (so a
+    /// later caller in the same observation cannot read them twice); None if
+    /// it read none of them.
+    pub fn take_extra_answers(&mut self) -> Option<BTreeMap<UnitId, planarian_schema::UnitAnswer>> {
+        self.extra_answers.take()
+    }
+
+    /// What the last `observe` read of `id`'s restart count; `NotAsked` if it
+    /// read none (see `restarts`).
+    pub fn restarts_of(&self, id: &UnitId) -> Restarts {
+        self.restarts.get(id).copied().unwrap_or(Restarts::NotAsked)
     }
 
     /// The logind session a session-bound unit instance belongs to.
@@ -392,7 +469,29 @@ impl Assembler {
         let started = b.clock().now();
         let now = started;
 
-        self.sessions = b.sessions().sessions().unwrap_or_default();
+        // logind's sessions, read again only when what it records of them
+        // has changed (their fingerprint), at least every
+        // `SESSIONS_REFRESH_EVERY`, and every tick while the fingerprint or
+        // the read fails (fail closed). A spawn or more every tick was an
+        // idle tick's (D27). The fingerprint is taken before the read, so a
+        // change in between is read on the next tick.
+        let fingerprint = b.sessions().sessions_fingerprint();
+        let due = match (self.sessions_read, fingerprint) {
+            (Some((at, seen)), Some(now_fp)) => now_fp != seen || now.0 >= at.0 + SESSIONS_REFRESH_EVERY.0,
+            _ => true,
+        };
+        if due {
+            match b.sessions().sessions() {
+                Ok(list) => {
+                    self.sessions = list;
+                    self.sessions_read = fingerprint.map(|f| (now, f));
+                }
+                Err(_) => {
+                    self.sessions = vec![];
+                    self.sessions_read = None;
+                }
+            }
+        }
         for s in self.sessions.iter_mut() {
             let seen = *self.session_seen.entry(s.id.clone()).or_insert(now);
             if s.created.0 == 0 {

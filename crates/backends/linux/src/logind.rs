@@ -133,6 +133,10 @@ impl SessionBackend for Logind {
         Ok(out)
     }
 
+    fn sessions_fingerprint(&self) -> Option<u64> {
+        sessions_fingerprint_in(std::path::Path::new(SESSIONS_DIR))
+    }
+
     fn power(&self) -> Option<PowerSource> {
         read_power()
     }
@@ -163,6 +167,33 @@ impl SessionBackend for Logind {
             .map(|s| s.id.clone())
             .collect()
     }
+}
+
+/// Where logind records its sessions, one file each.
+pub const SESSIONS_DIR: &str = "/run/systemd/sessions";
+
+/// `sessions_fingerprint` over `dir`: each entry's name, inode, size and
+/// modification time (to the nanosecond), in name order, hashed. The files
+/// are logind's private records: never opened, only listed and stat'ed
+/// (rule 21). logind rewrites a session's file (a new inode, by rename) when
+/// it records a change (`session_save`: state, seat, active, class, type,
+/// display, tty, locked hint), and creates or removes it with the session;
+/// IdleHint is not recorded (logind-session.c `session_set_idle_hint` only
+/// announces it on D-Bus). None if the directory cannot be listed or an
+/// entry cannot be stat'ed: the caller asks logind then.
+pub fn sessions_fingerprint_in(dir: &std::path::Path) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    use std::os::unix::fs::MetadataExt;
+    let mut entries: Vec<(String, u64, u64, i64, i64)> = vec![];
+    for e in std::fs::read_dir(dir).ok()? {
+        let e = e.ok()?;
+        let m = e.metadata().ok()?;
+        entries.push((e.file_name().to_string_lossy().into_owned(), m.ino(), m.size(), m.mtime(), m.mtime_nsec()));
+    }
+    entries.sort();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    entries.hash(&mut h);
+    Some(h.finish())
 }
 
 #[cfg(test)]
@@ -218,5 +249,36 @@ mod tests {
         assert!(!g.establishes());
         let r = parse_session("5", "User=1000\nClass=user\nSeat=\nRemote=yes\n").unwrap();
         assert!(r.establishes() && r.seat.is_none());
+    }
+
+    /// D27: the fingerprint changes when a session file appears, is
+    /// rewritten (logind writes a new file and renames it over the old) or
+    /// goes, and not otherwise; an unreadable directory is None. The files'
+    /// contents are never read.
+    #[test]
+    fn the_session_fingerprint_follows_logind_s_files_without_reading_them() {
+        let dir = std::env::temp_dir().join(format!("planarian-sessions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(sessions_fingerprint_in(&dir), None, "no directory");
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = sessions_fingerprint_in(&dir).unwrap();
+        std::fs::write(dir.join("3"), "ACTIVE=1\n").unwrap();
+        let one = sessions_fingerprint_in(&dir).unwrap();
+        assert_ne!(one, empty, "a session appeared");
+        assert_eq!(sessions_fingerprint_in(&dir), Some(one), "nothing changed");
+        // logind's save: a new file renamed over the old (a new inode).
+        std::fs::write(dir.join(".#3tmp"), "ACTIVE=0\n").unwrap();
+        let with_tmp = sessions_fingerprint_in(&dir).unwrap();
+        std::fs::rename(dir.join(".#3tmp"), dir.join("3")).unwrap();
+        let saved = sessions_fingerprint_in(&dir).unwrap();
+        assert_ne!(saved, one, "a session's record rewritten (Active changed)");
+        assert_ne!(saved, with_tmp);
+        // Unreadable contents do not matter: only names and stat are used.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.join("3"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(sessions_fingerprint_in(&dir).is_some(), "the contents are never opened");
+        std::fs::remove_file(dir.join("3")).unwrap();
+        assert_eq!(sessions_fingerprint_in(&dir), Some(empty), "the session went");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -350,8 +350,8 @@ fn main() {
         let ids: Vec<planarian_schema::UnitId> =
             args[2..].iter().map(|u| planarian_schema::UnitId::service(u.trim_end_matches(".service"))).collect();
         let backend = planarian_backend_linux::systemd::Systemd::new(std::env::temp_dir());
-        for (u, (observed, ended)) in args[2..].iter().zip(backend.observe_many(&ids)) {
-            println!("{u}\t{observed:?}\t{ended:?}");
+        for (u, a) in args[2..].iter().zip(backend.observe_many(&ids)) {
+            println!("{u}\t{:?}\t{:?}", a.observed, a.ended);
         }
         return;
     }
