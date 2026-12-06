@@ -141,6 +141,18 @@ impl FootprintView {
 }
 
 impl FootprintView {
+    /// Whether the footprints name every unit netwatch keeps one for at
+    /// `now`: the watch is attached and fresh (the same rule as
+    /// `protecting_now`), and no change stands unattributed. A wedged or dead
+    /// netwatch leaves its last `attached <t>` behind; once that is stale it
+    /// names nothing (fail closed: the daemon then lists systemd's units
+    /// every tick, D27).
+    pub fn names_every_footprint(&self, now: u64) -> bool {
+        matches!(self.watch, WatchState::Attached { at } if fresh(at, now)) && self.unattributed.is_empty()
+    }
+}
+
+impl FootprintView {
     /// Which of `tools` count as protecting traffic at `now` (§12d, fail
     /// closed): what the daemon carries in its observation.
     pub fn protecting(&self, tools: &[UnitId], now: u64) -> BTreeSet<UnitId> {
@@ -861,3 +873,28 @@ impl Tracker {
 #[cfg(test)]
 #[path = "rename_props.rs"]
 mod rename_props;
+
+#[cfg(test)]
+mod names_every_footprint_tests {
+    use super::*;
+
+    /// Fresh is at most `FRESH_SECS` old and at most `AHEAD_SECS` ahead; a
+    /// failed or unknown watch, or a change standing unattributed, names
+    /// nothing.
+    #[test]
+    fn only_a_fresh_attached_watch_with_nothing_unattributed_names_every_footprint() {
+        let now = 1000;
+        let at = |at| FootprintView { watch: WatchState::Attached { at }, ..Default::default() };
+        assert!(at(now).names_every_footprint(now));
+        assert!(at(now - FRESH_SECS).names_every_footprint(now), "exactly FRESH_SECS old");
+        assert!(!at(now - FRESH_SECS - 1).names_every_footprint(now), "stale: a dead netwatch's last heartbeat");
+        assert!(at(now + AHEAD_SECS).names_every_footprint(now));
+        assert!(!at(now + AHEAD_SECS + 1).names_every_footprint(now), "too far ahead");
+        let mut v = at(now);
+        v.unattributed = vec!["Route default: no unit made it".into()];
+        assert!(!v.names_every_footprint(now), "a change unattributed");
+        let failed = FootprintView { watch: WatchState::Failed { reason: "no BTF".into() }, ..Default::default() };
+        assert!(!failed.names_every_footprint(now));
+        assert!(!FootprintView::default().names_every_footprint(now), "unknown");
+    }
+}

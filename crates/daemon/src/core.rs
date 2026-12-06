@@ -1155,7 +1155,11 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
         // commands, so one command is the same reading. If that command
         // fails as a whole, they are asked as below, so a unit of the
         // rotation that `systemctl show` cannot handle blinds only the
-        // rotation, as it did.
+        // rotation, as it did. The budget's clock starts before it, so a
+        // combined command that failed (a hung systemd) is charged to the
+        // budget the rotation yields to: no more command time a tick than
+        // before the two were combined.
+        let t0 = self.b.clock().now();
         if chosen.len() + take <= crate::hold::UNMANAGED_BATCH {
             let both: Vec<UnitId> =
                 chosen.iter().cloned().chain((0..take).map(|i| rotate[(start + i) % rotate.len()].clone())).collect();
@@ -1170,7 +1174,6 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
         // one `systemctl show`), then the rotation's, unless the first took
         // the tick's whole budget for this work: managed observation and the
         // holds that follow are not made to wait behind it.
-        let t0 = self.b.clock().now();
         for chunk in chosen.chunks(crate::hold::UNMANAGED_BATCH) {
             self.observe_unmanaged(&mut s, &mut defs, chunk);
         }

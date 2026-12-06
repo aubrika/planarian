@@ -300,6 +300,10 @@ pub struct World {
     pub footprints_untrusted: bool,
     /// How many times `footprint_units` was asked.
     pub footprint_reads: u64,
+    /// netwatch died or wedged: its last `.watch` still says attached, but
+    /// stale (`footprint_units` only; the hold's own reads are scripted
+    /// apart).
+    pub netwatch_heartbeat_stale: bool,
     /// A hold's start takes this long (a slow or stuck `systemctl start`):
     /// every hold call gives up after its wait, the fake clock advanced by
     /// that much, and the hold lands later, as systemd's job would.
@@ -931,9 +935,14 @@ impl UnitBackend for Fake {
             }
             w.units.keys().filter(|u| u.kind == UnitKind::Service && u.scope == Scope::System).cloned().collect()
         };
-        let view = self.footprint_view(&units);
-        let attached = matches!(view.watch, planarian_backend_netwatch::WatchState::Attached { .. });
-        (attached && view.unattributed.is_empty()).then(|| view.units.keys().map(|n| UnitId::service(n)).collect())
+        let mut view = self.footprint_view(&units);
+        let now = self.w().now.0 / 1000;
+        if self.w().netwatch_heartbeat_stale {
+            view.watch = planarian_backend_netwatch::WatchState::Attached {
+                at: now.saturating_sub(planarian_backend_netwatch::FRESH_SECS + 1),
+            };
+        }
+        view.names_every_footprint(now).then(|| view.units.keys().map(|n| UnitId::service(n)).collect())
     }
 
     fn protecting(&self, tools: &[UnitId]) -> Result<BTreeSet<UnitId>, Outcome> {

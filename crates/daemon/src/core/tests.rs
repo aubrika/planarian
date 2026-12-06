@@ -5604,6 +5604,12 @@ mod unmanaged_tools {
         assert!(calls <= 4, "{calls} lists in 4 ticks");
         assert!(calls >= 3, "{calls}: fail closed, it is read every tick");
         r.fake.w().footprints_untrusted = false;
+        // netwatch died or wedged: its last heartbeat still says attached,
+        // but stale; fail closed, every tick (reviewer, #124).
+        r.fake.w().netwatch_heartbeat_stale = true;
+        let calls = lists(&mut r);
+        assert!((3..=4).contains(&calls), "{calls}: a stale watch, read every tick");
+        r.fake.w().netwatch_heartbeat_stale = false;
         r.ticks(1);
         assert_eq!(lists(&mut r), 0, "netwatch names every footprint: no list within 60 s of the last");
     }
@@ -5919,6 +5925,40 @@ mod unmanaged_tools {
         r.ticks(3);
         assert_eq!(r.fake.w().observe_many_calls, 6, "one for the manifest, one for the unmanaged tools, a tick");
         assert!(times_seen(&r, &extra).iter().sum::<u64>() > before, "the rotation stopped");
+    }
+
+    /// The combined command is charged to the budget: when it fails as a
+    /// whole and the always-observed tools are then asked apart, the two
+    /// together spending the budget make the rotation yield, so a hung
+    /// systemd costs no more command time a tick than before they were
+    /// combined (reviewer, #124). Cheap, the rotation runs.
+    #[test]
+    fn a_failed_combined_command_is_charged_to_the_budget() {
+        let (mut r, _) = many(5);
+        r.ticks(4);
+        assert_eq!(latched(&r), 5);
+        let extra: Vec<UnitId> = (0..3).map(|i| UnitId::service(&format!("x@{i:02}"))).collect();
+        {
+            let mut w = r.fake.w();
+            let now = w.now;
+            for u in &extra {
+                w.units.insert(u.clone(), UnitSim::active(now));
+            }
+            w.batch_poison.insert(extra[0].clone());
+        }
+        r.core.network_tools = Some(["t@".to_string(), "x@".to_string()].into_iter().collect());
+        r.ticks(1);
+        let commands = |r: &mut Rig, cost: u64| {
+            r.fake.w().command_cost = Millis(cost);
+            r.fake.w().observe_many_calls = 0;
+            r.ticks(3);
+            r.fake.w().observe_many_calls
+        };
+        // Each tick: the manifest, the combined command (fails), the
+        // always-observed chunk, and the rotation only if the budget is left.
+        assert_eq!(commands(&mut r, 0), 12, "cheap: the rotation runs");
+        let half = crate::hold::UNMANAGED_BUDGET.0 / 2 + 50;
+        assert_eq!(commands(&mut r, half), 9, "the failed combined command and the chunk spent the budget");
     }
 
     /// The boundary: always-observed tools and the rotation's that fill one
