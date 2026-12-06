@@ -1122,9 +1122,26 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
         } else {
             self.unmanaged_many_noted = false;
         }
-        // The tools always looked at, in a few commands (a chunk is one
-        // `systemctl show`), then the rotation's, unless the first took the
-        // tick's whole budget for this work: managed observation and the
+        // When the tools always looked at and the rotation's fit in one
+        // `systemctl show`, they are one command (D27: a command each was
+        // two of an idle tick's three). The budget below is between
+        // commands, so one command is the same reading. If that command
+        // fails as a whole, they are asked as below, so a unit of the
+        // rotation that `systemctl show` cannot handle blinds only the
+        // rotation, as it did.
+        if chosen.len() + take <= crate::hold::UNMANAGED_BATCH {
+            let both: Vec<UnitId> =
+                chosen.iter().cloned().chain((0..take).map(|i| rotate[(start + i) % rotate.len()].clone())).collect();
+            let results = self.b.units().observe_many(&both);
+            let failed = both.len() > 1 && results.iter().all(|a| matches!(a.observed, Err(Outcome::Failed(_))));
+            if !failed {
+                self.apply_unmanaged(&mut s, &mut defs, &both, results);
+                return (s, defs);
+            }
+        }
+        // Otherwise the tools always looked at, in a few commands (a chunk is
+        // one `systemctl show`), then the rotation's, unless the first took
+        // the tick's whole budget for this work: managed observation and the
         // holds that follow are not made to wait behind it.
         let t0 = self.b.clock().now();
         for chunk in chosen.chunks(crate::hold::UNMANAGED_BATCH) {
@@ -1148,6 +1165,18 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             return;
         }
         let results = self.b.units().observe_many(units);
+        self.apply_unmanaged(s, defs, units, results);
+    }
+
+    /// Put `observe_many`'s answers for `units` in `s` and `defs`, updating
+    /// latches (`observe_unmanaged`).
+    fn apply_unmanaged(
+        &mut self,
+        s: &mut SystemState,
+        defs: &mut UnitDefs,
+        units: &[UnitId],
+        results: Vec<planarian_schema::UnitAnswer>,
+    ) {
         for (u, planarian_schema::UnitAnswer { observed, ended, .. }) in units.iter().zip(results) {
             let held = s.holds.contains(u);
             let observed = match observed {

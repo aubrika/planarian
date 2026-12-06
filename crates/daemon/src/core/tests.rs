@@ -4883,6 +4883,56 @@ mod unmanaged_tools {
         assert_eq!(r.core.prev_auto_restarts.get(&sshd), Some(&4));
     }
 
+    /// D27: the unmanaged tools always looked at and the rotation's are one
+    /// `systemctl show` when they fit in one (they were a command each: two
+    /// of an idle tick's three on the bench, run 47605271371). If that
+    /// command fails as a whole, they are asked as before, apart, so a
+    /// rotation unit `systemctl show` cannot handle does not blind a tool
+    /// that is always looked at.
+    #[test]
+    fn the_unmanaged_tools_are_one_command_and_a_bad_rotation_unit_blinds_only_the_rotation() {
+        use planarian_fake::UnitSim;
+        let store = MemStore::new(8 << 20);
+        let fake = gym_world(store.clone());
+        let steering = UnitId::service("modprobe@m0");
+        {
+            let mut w = fake.w();
+            for g in w.gens.values_mut() {
+                g.eval.network_tools.insert("modprobe@".to_string());
+            }
+            let now = w.now;
+            for i in 0..10 {
+                w.units.insert(UnitId::service(&format!("modprobe@m{i}")), UnitSim::active(now));
+            }
+            w.steers_traffic(&steering);
+            w.alive.insert(100);
+        }
+        let mut j = Journal::open(store).unwrap();
+        j.append(fake.w().now, Record::KnownGood(GenerationId(1))).unwrap();
+        let core = Core::start(j, fake.clone(), OwnerId::Daemon { pid: 100, boot_id: Hash::ZERO }, config());
+        let mut r = Rig { fake, core };
+        r.ticks(6);
+        assert_eq!(r.core.unmanaged.len(), 10);
+        assert_eq!(r.core.unmanaged_latch.get(&steering), Some(&true), "the steering tool is looked at every tick");
+        let reset = |r: &Rig| {
+            let mut w = r.fake.w();
+            w.observe_many_calls = 0;
+            w.observe_counts.clear();
+        };
+        // The manifest's units in one command, the unmanaged tools in one.
+        reset(&r);
+        r.ticks(10);
+        assert_eq!(r.fake.w().observe_many_calls, 20, "observe_many commands in 10 idle ticks");
+        // A rotation unit makes the command fail as a whole: the steering
+        // tool is still read every tick, and is neither held nor alarmed.
+        r.fake.w().batch_poison.insert(UnitId::service("modprobe@m5"));
+        reset(&r);
+        r.ticks(10);
+        assert_eq!(r.fake.w().observe_counts.get(&steering).copied(), Some(10), "the steering tool went unread");
+        assert!(!r.fake.w().held.contains(&steering), "{:?}", r.core.notices);
+        assert_eq!(says(&r, &alarm_text("modprobe@m0")), 0, "{:?}", r.core.notices);
+    }
+
     /// D27: the Security services' restart counts are read in the batched
     /// observe, and only that tick's: when the batch fails as a whole (the
     /// one-at-a-time fallback reads no count), they are asked in one command
@@ -5560,14 +5610,21 @@ mod unmanaged_tools {
         assert!(!r.fake.w().held.contains(&web), "the hold lifts once it is back");
     }
 
+    /// Always-observed tools enough that they and the rotation's do not fit
+    /// in one `systemctl show` (`UNMANAGED_BATCH`), so they are apart and the
+    /// rotation can yield: the budget tests' regime. (When they fit, they are
+    /// one command and there is nothing behind it to yield:
+    /// `one_dear_command_is_still_one_command`.)
+    const SPLIT: usize = crate::hold::UNMANAGED_BATCH - crate::hold::UNMANAGED_OBSERVE_PER_TICK + 1;
+
     /// If observing the tools always looked at takes the tick's budget for
     /// this work, the rotation waits for the next tick: the managed
     /// observation and the holds after it are not made to wait behind it.
     #[test]
     fn the_rotation_yields_when_the_always_observed_tools_take_the_budget() {
-        let (mut r, _) = many(5);
-        r.ticks(4);
-        assert_eq!(latched(&r), 5, "five tools latched protecting");
+        let (mut r, _) = many(SPLIT);
+        r.ticks(6);
+        assert_eq!(latched(&r), SPLIT, "the tools latched protecting");
         let extra: Vec<UnitId> = (0..10).map(|i| UnitId::service(&format!("x@{i:02}"))).collect();
         {
             let mut w = r.fake.w();
@@ -5596,13 +5653,13 @@ mod unmanaged_tools {
         assert!(seen_extra(&r) > before, "the rotation never resumed");
     }
 
-    /// `n` rotating tools (`x@NN`, protecting nothing) beside five always
+    /// `n` rotating tools (`x@NN`, protecting nothing) beside `SPLIT` always
     /// observed ones (latched protecting); returns the rig and the rotating
     /// names. For the budget tests.
     fn budgeted(n: usize) -> (Rig, Vec<UnitId>) {
-        let (mut r, _) = many(5);
-        r.ticks(4);
-        assert_eq!(latched(&r), 5);
+        let (mut r, _) = many(SPLIT);
+        r.ticks(6);
+        assert_eq!(latched(&r), SPLIT);
         let extra: Vec<UnitId> = (0..n).map(|i| UnitId::service(&format!("x@{i:02}"))).collect();
         {
             let mut w = r.fake.w();
@@ -5654,6 +5711,60 @@ mod unmanaged_tools {
             times_seen(&r, &extra).iter().sum::<u64>() > before.iter().sum::<u64>(),
             "it did not run just under it"
         );
+    }
+
+    /// D27: when the always-observed tools and the rotation's fit in one
+    /// command, a dear command is still the only one: nothing runs behind
+    /// it (what the yield protects), and the rotation goes on.
+    #[test]
+    fn one_dear_command_is_still_one_command() {
+        let (mut r, _) = many(5);
+        r.ticks(4);
+        assert_eq!(latched(&r), 5);
+        let extra: Vec<UnitId> = (0..10).map(|i| UnitId::service(&format!("x@{i:02}"))).collect();
+        {
+            let mut w = r.fake.w();
+            let now = w.now;
+            for u in &extra {
+                w.units.insert(u.clone(), UnitSim::active(now));
+            }
+        }
+        r.core.network_tools = Some(["t@".to_string(), "x@".to_string()].into_iter().collect());
+        r.ticks(1);
+        r.fake.w().command_cost = Millis(crate::hold::UNMANAGED_BUDGET.0 * 2);
+        r.fake.w().observe_many_calls = 0;
+        let before = times_seen(&r, &extra).iter().sum::<u64>();
+        r.ticks(3);
+        assert_eq!(r.fake.w().observe_many_calls, 6, "one for the manifest, one for the unmanaged tools, a tick");
+        assert!(times_seen(&r, &extra).iter().sum::<u64>() > before, "the rotation stopped");
+    }
+
+    /// The boundary: always-observed tools and the rotation's that fill one
+    /// `systemctl show` exactly are one command; one more, two.
+    #[test]
+    fn the_unmanaged_tools_are_one_command_up_to_a_full_batch() {
+        let commands = |always: usize| {
+            let (mut r, _) = many(always);
+            r.ticks(6);
+            assert_eq!(latched(&r), always);
+            let extra: Vec<UnitId> = (0..10).map(|i| UnitId::service(&format!("x@{i:02}"))).collect();
+            {
+                let mut w = r.fake.w();
+                let now = w.now;
+                for u in &extra {
+                    w.units.insert(u.clone(), UnitSim::active(now));
+                }
+            }
+            r.core.network_tools = Some(["t@".to_string(), "x@".to_string()].into_iter().collect());
+            r.ticks(1);
+            r.fake.w().observe_many_calls = 0;
+            r.ticks(3);
+            let n = r.fake.w().observe_many_calls;
+            drop(r);
+            n
+        };
+        assert_eq!(commands(SPLIT - 1), 6, "a full batch: one command for the unmanaged tools");
+        assert_eq!(commands(SPLIT), 9, "one past it: two");
     }
 
     mod props {
