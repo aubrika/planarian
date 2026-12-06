@@ -72,4 +72,35 @@ assert b.round_may_start(6, 5, 15000, 3000, 19000)
 # periodic cost in it moves the mean, and not the median.
 mean, median = b.idle_cpu([0.2, 0.2, 1.4])
 assert abs(mean - 0.6) < 1e-12 and median == 0.2
+# The idle profile. /proc/<pid>/stat: the name may hold spaces and
+# parentheses; utime (7) and stime (5) are counted after the last ')'.
+assert b.proc_stat_ticks(
+    "812 (plan (ariad) x) S 1 812 812 0 -1 4194560 100 0 0 0 7 5 0 0 20 0 9 0 12345 1000000 500 18446744073709551615") == 12
+try:
+    b.proc_stat_ticks("not a stat line")
+    raise AssertionError("an unreadable stat line must raise")
+except ValueError:
+    pass
+
+# The exec census: pid-prefixed and [pid N]-prefixed lines both count; a
+# failed exec and a signal line do not.
+strace = "\n".join([
+    '812   execve("/run/current-system/sw/bin/systemctl", ["systemctl", "show", "--property=Id,Names", "a.service"], 0x7ffd /* 9 vars */) = 0',
+    '[pid   813] execve("/run/current-system/sw/bin/systemctl", ["systemctl", "show", "--property=Id,Names", "b.service"], 0x7ffd /* 9 vars */) = 0',
+    '814 execve("/run/current-system/sw/bin/loginctl", ["loginctl", "list-sessions", "--no-legend"], 0x7ffd /* 9 vars */) = 0',
+    '815 execve("/usr/bin/loginctl", ["loginctl", "list-sessions", "--no-legend"], 0x7ffd /* 9 vars */) = -1 ENOENT (No such file or directory)',
+    '812 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=813, si_uid=0, si_status=0, si_utime=0, si_stime=0} ---',
+])
+assert b.exec_census(strace) == {"systemctl show --property=Id,Names": 2, "loginctl list-sessions --no-legend": 1}, b.exec_census(strace)
+
+# Context switches per thread name, threads of one name summed.
+st = lambda v, n: f"Name:\tx\nvoluntary_ctxt_switches:\t{v}\nnonvoluntary_ctxt_switches:\t{n}\n"
+assert b.thread_switches({"tick": [st(4, 1), st(6, 1)], "io": [st(5, 1)]}) == {"tick": 12, "io": 6}
+
+# The CPU split: 0.3 s of cgroup CPU in 60 s is 0.5%, of which 6 ticks at
+# 100 Hz (0.06 s) are the main process's own; children never go negative.
+split = b.cpu_split(300_000, 6, 100, 60)
+assert abs(split["cgroup_percent"] - 0.5) < 1e-12 and abs(split["self_percent"] - 0.1) < 1e-12, split
+assert abs(split["children_percent"] - 0.4) < 1e-12 and split["tick_resolution_percent"] == 100 / 100 / 60, split
+assert b.cpu_split(10_000, 6, 100, 60)["children_percent"] == 0.0
 print("bench_lib: ok")

@@ -86,3 +86,59 @@ def idle_cpu(window_cpus):
     over all windows divided by their total length, the meaning the old single
     window had; the median is reported beside it."""
     return sum(window_cpus) / len(window_cpus), statistics.median(window_cpus)
+
+
+# The idle profile (report only, never part of the budget).
+
+def proc_stat_ticks(stat):
+    """utime + stime, in clock ticks, from the text of /proc/<pid>/stat. The
+    process name (field 2) may contain spaces and parentheses, so the rest of
+    the fields are counted from the last ')'. Raises ValueError if it cannot
+    be read."""
+    rest = stat[stat.rindex(")") + 1:].split()
+    # rest[0] is the state (field 3): utime is field 14, stime field 15.
+    return int(rest[11]) + int(rest[12])
+
+
+EXECVE = re.compile(r'^(?:\[pid\s+)?(\d+)\]?\s+execve\("([^"]*)", \[(.*?)\], .*\)\s+=\s+(-?\d+)')
+
+
+def exec_census(strace_text):
+    """{command: count} from strace -f -e trace=execve output: the program's
+    basename plus argv[1:3]; failed execs (a negative result) are not counted."""
+    counts = {}
+    for line in strace_text.splitlines():
+        m = EXECVE.match(line.strip())
+        if not m or int(m.group(4)) < 0:
+            continue
+        argv = re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(3))
+        prog = m.group(2).rsplit("/", 1)[-1]
+        key = " ".join([prog] + argv[1:3])
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def thread_switches(statuses):
+    """{comm: total} of voluntary + nonvoluntary context switches, from
+    {comm: [the text of /proc/<pid>/task/<tid>/status]}."""
+    out = {}
+    for comm, texts in statuses.items():
+        total = 0
+        for text in texts:
+            for line in text.splitlines():
+                if line.startswith(("voluntary_ctxt_switches:", "nonvoluntary_ctxt_switches:")):
+                    total += int(line.split(":", 1)[1])
+        out[comm] = out.get(comm, 0) + total
+    return out
+
+
+def cpu_split(cgroup_usec, self_ticks, clk_tck, window_s):
+    """The unit's cgroup CPU over a window split into the main process's own
+    and the rest (its children), as percent of one core. The own figure is
+    counted in clock ticks, so its resolution is reported beside it."""
+    own_s = self_ticks / clk_tck
+    total_s = cgroup_usec / 1e6
+    return {"cgroup_percent": 100 * total_s / window_s,
+            "self_percent": 100 * own_s / window_s,
+            "children_percent": 100 * max(total_s - own_s, 0.0) / window_s,
+            "tick_resolution_percent": 100 / clk_tck / window_s}

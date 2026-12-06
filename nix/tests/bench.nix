@@ -195,6 +195,61 @@ let
                           "runner_calibration_s": round(min(calib), 3),
                           "targets": {"cpu_percent_of_one_core": 0.5, "resident_mb": 50}}
         print(json.dumps(report["idle"]))
+
+    # Report only, after the windows so it cannot perturb the figure: the
+    # daemon's own CPU against its children's, the commands it starts, and
+    # the context switches of its long-lived threads. It never touches the
+    # budget assertions, and records its own failure rather than raising it.
+    with subtest("idle profile"):
+        PROFILE_S, STRACE_S = 60, 30
+        try:
+            main = guest("systemctl show -p MainPID --value planariad.service").strip()
+            cg = guest("systemctl show -p ControlGroup --value planariad.service").strip()
+            rcg = guest("systemctl show -p ControlGroup --value planarian-recovery.service").strip()
+            clk = int(guest("getconf CLK_TCK").strip())
+
+            def usec(path):
+                text = guest(f"cat /sys/fs/cgroup{path}/cpu.stat")
+                return int(dict(l.split() for l in text.splitlines())["usage_usec"])
+
+            def self_ticks():
+                # The process's own utime+stime, dead threads included.
+                return lib.proc_stat_ticks(guest(f"cat /proc/{main}/stat"))
+
+            def threads():
+                # Live threads only: the readers a command starts are gone by
+                # the time of a sample, so this is the long-lived threads.
+                out = {}
+                for t in guest(f"ls /proc/{main}/task").split():
+                    comm = guest(f"cat /proc/{main}/task/{t}/comm 2>/dev/null || true").strip()
+                    out.setdefault(comm, []).append(guest(f"cat /proc/{main}/task/{t}/status 2>/dev/null || true"))
+                return out
+
+            s0, c0, r0, w0 = self_ticks(), usec(cg), usec(rcg), lib.thread_switches(threads())
+            machine.sleep(PROFILE_S)
+            s1, c1, r1, w1 = self_ticks(), usec(cg), usec(rcg), lib.thread_switches(threads())
+            split = lib.cpu_split(c1 - c0, s1 - s0, clk, PROFILE_S)
+            # Then the execs, apart from the CPU window (strace costs CPU):
+            # every thread attached, children and new threads followed;
+            # SIGINT detaches strace cleanly.
+            attach = " ".join(f"-p {t}" for t in guest(f"ls /proc/{main}/task").split())
+            guest(f"timeout -s INT {STRACE_S} strace -f -qq -e trace=execve -o /tmp/bench/execs.txt {attach} || true", 120)
+            census = lib.exec_census(guest("cat /tmp/bench/execs.txt"))
+            report["idle_profile"] = {
+                "note": "report only: measured after the idle windows, never part of the budget; the CPU split is a "
+                        f"{PROFILE_S} s window with no tracing, the exec census a separate {STRACE_S} s window under strace",
+                "window_s": PROFILE_S, "clk_tck": clk,
+                "planariad": {k: round(v, 4) for k, v in split.items()},
+                "planarian_recovery_cgroup_percent": round(100 * (r1 - r0) / 1e6 / PROFILE_S, 4),
+                "ctx_switches_per_s_by_long_lived_thread": {
+                    k: round((w1[k] - w0[k]) / PROFILE_S, 2) for k in sorted(w1) if k in w0},
+                "exec_census": census, "exec_census_window_s": STRACE_S,
+                "execs_per_s": round(sum(census.values()) / STRACE_S, 3),
+                "runner_calibration_s": report["idle"]["runner_calibration_s"],
+            }
+        except Exception as e:
+            report["idle_profile"] = {"error": f"{type(e).__name__}: {e}"}
+        print("IDLE PROFILE " + json.dumps(report["idle_profile"]))
   '';
 
   report = ''
@@ -212,7 +267,8 @@ in
     # so 30 minutes is a wide margin; the workflow's 60-minute job timeout
     # leaves room beyond it for installing Nix and building the VM.
     globalTimeout = 1800;
-    nodes.machine = node { };
+    # strace for the report-only exec census (the idle profile).
+    nodes.machine = node { environment.systemPackages = [ pkgs.strace ]; };
     testScript = common + idleMeasure + report + ''
       idle = report["idle"]
       print(f"SUMMARY idle CPU (mean of the windows) {idle['cpu_percent_of_one_core']}% of a core (windows {idle['cpu_percent_windows']}), "
