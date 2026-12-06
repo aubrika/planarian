@@ -104,6 +104,14 @@ pub struct Assembler {
     /// just before that read; None when the next `observe` must read them
     /// (never read, the fingerprint unreadable, or the read failed).
     sessions_read: Option<(Timestamp, u64)>,
+    /// System units outside the manifest that the caller wants read in the
+    /// same batched command as the manifest's (the daemon's unmanaged network
+    /// tools, D27 fix 2b): set before `observe`, answered in `extra_answers`.
+    pub extra: Vec<UnitId>,
+    /// Their answers from this observation's batch, or None if it read none
+    /// of them (none asked, or the batch failed as a whole: then the caller
+    /// asks them itself). Emptied at the start of every `observe`.
+    extra_answers: Option<BTreeMap<UnitId, planarian_schema::UnitAnswer>>,
 }
 
 impl Assembler {
@@ -304,20 +312,47 @@ impl Assembler {
     /// whose answer could not be read is `Unknown`, never guessed.
     fn observe_in_systemd<B: Backends>(&mut self, b: &B, ids: &[UnitId]) -> BTreeMap<UnitId, Observed> {
         self.restarts.clear();
+        self.extra_answers = None;
         let mut out = BTreeMap::new();
         let (system, other): (Vec<&UnitId>, Vec<&UnitId>) = ids.iter().partition(|u| u.scope == Scope::System);
         let since = b.clock().now();
         let unknown = |e: planarian_schema::Outcome| Observed::Unknown { since, reason: format!("backend: {e:?}") };
-        if !system.is_empty() {
-            let ids: Vec<UnitId> = system.into_iter().cloned().collect();
-            let answers = b.units().observe_many(&ids);
+        let ids: Vec<UnitId> = system.into_iter().cloned().collect();
+        // The caller's extra units ride in the same command (D27 fix 2b).
+        let extra: Vec<UnitId> = self
+            .extra
+            .iter()
+            .filter(|u| u.scope == Scope::System && !ids.contains(u))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let failed_whole = |answers: &[planarian_schema::UnitAnswer]| {
+            answers.len() > 1 && answers.iter().all(|a| matches!(a.observed, Err(planarian_schema::Outcome::Failed(_))))
+        };
+        let mut answers = if ids.is_empty() && extra.is_empty() {
+            vec![]
+        } else {
+            let all: Vec<UnitId> = ids.iter().chain(&extra).cloned().collect();
+            b.units().observe_many(&all)
+        };
+        if !extra.is_empty() {
+            if failed_whole(&answers) {
+                // An extra unit `systemctl show` cannot handle must not blind
+                // the manifest: the manifest's units are asked again without
+                // them, and the caller asks its own (`extra_answers` None).
+                answers = if ids.is_empty() { vec![] } else { b.units().observe_many(&ids) };
+            } else {
+                let theirs = answers.split_off(ids.len());
+                self.extra_answers = Some(extra.into_iter().zip(theirs).collect());
+            }
+        }
+        if !ids.is_empty() {
             // The command itself failed (every unit's answer is `Failed`; a
             // name the output does not account for is `Unknown` for that name
             // alone): one bad unit or a timeout must not blind the whole
             // manifest, so each is asked alone, within `BATCH_FALLBACK_BUDGET`.
-            let batch_failed = ids.len() > 1
-                && answers.iter().all(|a| matches!(a.observed, Err(planarian_schema::Outcome::Failed(_))));
-            if batch_failed {
+            if failed_whole(&answers) {
                 // (The one-at-a-time answers read no restart count.)
                 let started = b.clock().now();
                 for (id, first) in ids.iter().zip(answers) {
@@ -336,6 +371,13 @@ impl Assembler {
             out.insert(id.clone(), b.units().observe(id).unwrap_or_else(unknown));
         }
         out
+    }
+
+    /// The answers this observation's batch gave for `extra`, taken (so a
+    /// later caller in the same observation cannot read them twice); None if
+    /// it read none of them.
+    pub fn take_extra_answers(&mut self) -> Option<BTreeMap<UnitId, planarian_schema::UnitAnswer>> {
+        self.extra_answers.take()
     }
 
     /// What the last `observe` read of `id`'s restart count; `NotAsked` if it

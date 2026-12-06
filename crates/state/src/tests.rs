@@ -727,3 +727,54 @@ fn a_failed_session_read_is_tried_again_every_tick() {
     tick(&fake, &mut a);
     assert_eq!(fake.w().session_lists - before, 0, "read again: back to the fingerprint");
 }
+
+/// D27 fix 2b: units outside the manifest (`extra`) ride in the manifest's
+/// one command, and their answers are kept for the caller, once.
+#[test]
+fn extra_units_ride_in_the_manifest_s_batch() {
+    let (fake, mut a) = rig();
+    tick(&fake, &mut a);
+    let vpn = UnitId::service("some-vpn");
+    {
+        let mut w = fake.w();
+        let now = w.now;
+        w.units.insert(vpn.clone(), planarian_fake::UnitSim::active(now));
+        w.observe_many_calls = 0;
+    }
+    a.extra = vec![vpn.clone()];
+    tick(&fake, &mut a);
+    assert_eq!(fake.w().observe_many_calls, 1, "one command for the manifest and the extra");
+    let got = a.take_extra_answers().expect("answered");
+    assert_eq!(got.get(&vpn).map(|x| x.observed.clone()), Some(Ok(Observed::Active)));
+    assert!(a.take_extra_answers().is_none(), "taken once");
+    // Answered but not taken, then a batch that fails as a whole: the old
+    // answers are not handed out as this observation's.
+    tick(&fake, &mut a);
+    fake.w().batch_poison.insert(vpn.clone());
+    tick(&fake, &mut a);
+    assert!(a.take_extra_answers().is_none(), "a previous observation's answers were kept");
+}
+
+/// D27 fix 2b: an extra unit that makes the batch fail as a whole does not
+/// blind the manifest: its units are asked again without the extras (one
+/// more command), read as before, and the extras are left to the caller.
+#[test]
+fn an_extra_unit_that_fails_the_batch_does_not_blind_the_manifest() {
+    let (fake, mut a) = rig();
+    let (before, _) = tick(&fake, &mut a);
+    let bad = UnitId::service("some-vpn");
+    {
+        let mut w = fake.w();
+        w.batch_poison.insert(bad.clone());
+        w.observe_many_calls = 0;
+        w.observe_single_calls = 0;
+    }
+    a.extra = vec![bad];
+    let (s, _) = tick(&fake, &mut a);
+    assert_eq!(fake.w().observe_many_calls, 2, "the batch, then the manifest alone");
+    assert_eq!(fake.w().observe_single_calls, 0, "no unit asked alone");
+    assert!(a.take_extra_answers().is_none(), "the extras are the caller's to ask");
+    for (u, (o, _)) in &before.units {
+        assert_eq!(s.units.get(u).map(|x| &x.0), Some(o), "{u}: read as before");
+    }
+}

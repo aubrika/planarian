@@ -66,6 +66,16 @@ pub const NEW_DECLARATIONS_FOR: Millis = Millis::secs(24 * 3600);
 
 /// How often the running daemon re-reads its journal's hash chain (I18).
 pub const CHAIN_CHECK_EVERY: Millis = Millis::secs(3600);
+/// What `pick_unmanaged` asked the batch to read: the tools, the unmanaged
+/// set they were chosen from, and the rotation's place (`start`, `take`).
+#[derive(Debug)]
+struct UnmanagedPick {
+    ids: Vec<UnitId>,
+    from: BTreeSet<UnitId>,
+    start: usize,
+    take: usize,
+}
+
 /// §12d: how long a tick waits for the host to confirm a hold the daemon
 /// asks for on a network tool's stop outside Planarian; past it the hold
 /// counts as held (fail closed) and its job goes on in the host.
@@ -315,6 +325,9 @@ pub struct Core<B: Backends + Clone, S: Store> {
     /// reached.
     unmanaged_latch: BTreeMap<UnitId, bool>,
     unmanaged_cursor: usize,
+    /// The unmanaged tools this observation's batch was asked to read (D27
+    /// fix 2b; `pick_unmanaged`), until `with_unmanaged` takes them.
+    unmanaged_pick: Option<UnmanagedPick>,
     /// The last `list` of systemd's units for template instances, and when.
     unmanaged_listed: Option<(Timestamp, Option<Vec<UnitId>>)>,
     unmanaged_many_noted: bool,
@@ -524,6 +537,7 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             hold_deferred: BTreeSet::new(),
             unmanaged_latch: BTreeMap::new(),
             unmanaged_cursor: 0,
+            unmanaged_pick: None,
             unmanaged_listed: None,
             unmanaged_many_noted: false,
             switch_window: None,
@@ -777,6 +791,7 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
         } else {
             self.cfg.exec.settings.max_tier
         };
+        self.pick_unmanaged(l.holds());
         let mut s = self.asm.observe(&self.b, &ctx);
         // §12d: what is held now, the journal's and the host's (fail closed:
         // either one holding is held).
@@ -1120,25 +1135,10 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
     /// holds nothing. A new run overwrites the latch.
     fn with_unmanaged(&mut self, s: &SystemState, defs: &UnitDefs) -> (SystemState, UnitDefs) {
         let (mut s, mut defs) = (s.clone(), defs.clone());
-        let standing = |me: &Self, u: &UnitId| {
-            s.holds.contains(u)
-                || me.hold_released.contains_key(u)
-                || me.release_unconfirmed.contains_key(u)
-                || me.lift_unconfirmed.contains_key(u)
-        };
-        let all: Vec<UnitId> = self.unmanaged.iter().cloned().collect();
-        let (must, rest): (Vec<UnitId>, Vec<UnitId>) = all.into_iter().partition(|u| standing(self, u));
-        // A plain tool's footprint is netwatch's own word whether it runs or
-        // not, so one reported protecting is looked at every tick; an
-        // instance's is gone when it stops, so its latch says.
-        let (every, rotate): (Vec<UnitId>, Vec<UnitId>) = rest.into_iter().partition(|u| {
-            self.unmanaged_latch.get(u) == Some(&true)
-                || (planarian_backend_netwatch::host::footprint_outlives_the_unit(u) && s.protecting.contains(u))
-        });
+        let (chosen, rotate) = self.select_unmanaged(&s.holds, &s.protecting);
         let take = rotate.len().min(crate::hold::UNMANAGED_OBSERVE_PER_TICK);
         let start = if rotate.is_empty() { 0 } else { self.unmanaged_cursor % rotate.len() };
         self.unmanaged_cursor = start + take;
-        let chosen: Vec<UnitId> = must.into_iter().chain(every).collect();
         if chosen.len() > crate::hold::UNMANAGED_MANY {
             if !std::mem::replace(&mut self.unmanaged_many_noted, true) {
                 self.notice(format!(
@@ -1148,6 +1148,52 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             }
         } else {
             self.unmanaged_many_noted = false;
+        }
+        // D27 fix 2b (owner decision, Dec 6): the tools were read in the
+        // tick's first batch, with the manifest's units, chosen from the
+        // previous tick's holds and netwatch reads (`pick_unmanaged`). Their
+        // answers are applied here; a tool that is standing or always looked
+        // at *now* but was not in that batch (a host hold that appeared this
+        // tick, a tool netwatch reports protecting now), and an instance
+        // found this tick (`refresh_unmanaged`'s trigger; at most
+        // `UNMANAGED_OBSERVE_PER_TICK` of them a tick), are read now, in
+        // a command of their own: on an idle tick there are none, and the
+        // tick is one `systemctl show`. What this changes: the batch's read
+        // can be earlier than the hold decision by what runs between (the
+        // residue rule and its second looks, at most `RESIDUE_LOOK_WAIT`, and
+        // the hourly chain check); a hold or a lift is re-read before it is
+        // made (`defer_or_let_off`, `running_now`), so a staler read only
+        // delays one, by at most a tick. OnFailure= is unchanged. If the
+        // batch read none of them (it failed as a whole, or they did not fit
+        // in one), they are asked as below, as before.
+        if let (Some(pick), Some(mut answers)) = (self.unmanaged_pick.take(), self.asm.take_extra_answers()) {
+            let read: Vec<UnitId> =
+                pick.ids.iter().filter(|u| self.unmanaged.contains(*u) && answers.contains_key(*u)).cloned().collect();
+            let results: Vec<planarian_schema::UnitAnswer> = read.iter().filter_map(|u| answers.remove(u)).collect();
+            self.apply_unmanaged(&mut s, &mut defs, &read, results);
+            // Instances found this tick: at most the rotation's number of
+            // them (a hundred appearing at once rotate in, as before; the
+            // cost a tick does not grow with them, #106).
+            let found: Vec<UnitId> = self
+                .unmanaged
+                .difference(&pick.from)
+                .filter(|u| !chosen.contains(*u))
+                .take(crate::hold::UNMANAGED_OBSERVE_PER_TICK)
+                .cloned()
+                .collect();
+            let missing: Vec<UnitId> = chosen
+                .iter()
+                .chain(&found)
+                .filter(|u| !read.contains(*u))
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            for chunk in missing.chunks(crate::hold::UNMANAGED_BATCH) {
+                self.observe_unmanaged(&mut s, &mut defs, chunk);
+            }
+            self.unmanaged_cursor = pick.start + pick.take;
+            return (s, defs);
         }
         // When the tools always looked at and the rotation's fit in one
         // `systemctl show`, they are one command (D27: a command each was
@@ -1186,6 +1232,59 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             self.unmanaged_cursor = start;
         }
         (s, defs)
+    }
+
+    /// The unmanaged tools to look at, given the holds and netwatch's
+    /// `protecting` to go by: (always looked at, the rotation's candidates).
+    /// Always: those whose hold stands or is pending, and those seen running
+    /// whose latch says they protected traffic (or a plain tool netwatch
+    /// reports protecting: its footprint outlives the unit). The rest rotate.
+    fn select_unmanaged(&self, holds: &BTreeSet<UnitId>, protecting: &BTreeSet<UnitId>) -> (Vec<UnitId>, Vec<UnitId>) {
+        let standing = |u: &UnitId| {
+            holds.contains(u)
+                || self.hold_released.contains_key(u)
+                || self.release_unconfirmed.contains_key(u)
+                || self.lift_unconfirmed.contains_key(u)
+        };
+        let (must, rest): (Vec<UnitId>, Vec<UnitId>) = self.unmanaged.iter().cloned().partition(|u| standing(u));
+        // A plain tool's footprint is netwatch's own word whether it runs or
+        // not, so one reported protecting is looked at every tick; an
+        // instance's is gone when it stops, so its latch says.
+        let (every, rotate): (Vec<UnitId>, Vec<UnitId>) = rest.into_iter().partition(|u| {
+            self.unmanaged_latch.get(u) == Some(&true)
+                || (planarian_backend_netwatch::host::footprint_outlives_the_unit(u) && protecting.contains(u))
+        });
+        (must.into_iter().chain(every).collect(), rotate)
+    }
+
+    /// D27 fix 2b (owner decision, Dec 6): choose the unmanaged tools this
+    /// observation's batch reads with the manifest's units, before this
+    /// observation reads the holds and netwatch: from the journal's holds
+    /// (current), the previous observation's host holds and `protecting`,
+    /// and the unmanaged set as last refreshed. `with_unmanaged` reads, in a
+    /// command of its own, whatever this missed. The rotation's cursor moves
+    /// in `with_unmanaged`, once a tick, not here (an observation can run
+    /// several times a tick). None when the tools do not fit in one batch
+    /// (`UNMANAGED_BATCH`): they are then asked apart, as before.
+    fn pick_unmanaged(&mut self, journaled: BTreeSet<UnitId>) {
+        self.asm.extra.clear();
+        self.unmanaged_pick = None;
+        if self.unmanaged.is_empty() {
+            return;
+        }
+        let (mut holds, protecting) =
+            self.last.as_ref().map(|(s, _)| (s.holds.clone(), s.protecting.clone())).unwrap_or_default();
+        holds.extend(journaled);
+        let (chosen, rotate) = self.select_unmanaged(&holds, &protecting);
+        let take = rotate.len().min(crate::hold::UNMANAGED_OBSERVE_PER_TICK);
+        if chosen.len() + take > crate::hold::UNMANAGED_BATCH {
+            return;
+        }
+        let start = if rotate.is_empty() { 0 } else { self.unmanaged_cursor % rotate.len() };
+        let ids: Vec<UnitId> =
+            chosen.into_iter().chain((0..take).map(|i| rotate[(start + i) % rotate.len()].clone())).collect();
+        self.asm.extra = ids.clone();
+        self.unmanaged_pick = Some(UnmanagedPick { ids, from: self.unmanaged.clone(), start, take });
     }
 
     /// Observe `units` in one backend call and put each in `s` and `defs`,

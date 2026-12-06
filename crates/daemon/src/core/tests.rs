@@ -4980,10 +4980,10 @@ mod unmanaged_tools {
             w.observe_many_calls = 0;
             w.observe_counts.clear();
         };
-        // The manifest's units in one command, the unmanaged tools in one.
+        // The manifest's units and the unmanaged tools in one command (fix 2b).
         reset(&r);
         r.ticks(10);
-        assert_eq!(r.fake.w().observe_many_calls, 20, "observe_many commands in 10 idle ticks");
+        assert_eq!(r.fake.w().observe_many_calls, 10, "observe_many commands in 10 idle ticks");
         // A rotation unit makes the command fail as a whole: the steering
         // tool is still read every tick, and is neither held nor alarmed.
         r.fake.w().batch_poison.insert(UnitId::service("modprobe@m5"));
@@ -5857,6 +5857,9 @@ mod unmanaged_tools {
             }
         }
         r.core.network_tools = Some(["t@".to_string(), "x@".to_string()].into_iter().collect());
+        // Known before the test's ticks: the tick that finds instances reads
+        // some of them at once (fix 2b), which is not the regime under test.
+        r.ticks(1);
         (r, extra)
     }
 
@@ -5923,7 +5926,11 @@ mod unmanaged_tools {
         r.fake.w().observe_many_calls = 0;
         let before = times_seen(&r, &extra).iter().sum::<u64>();
         r.ticks(3);
-        assert_eq!(r.fake.w().observe_many_calls, 6, "one for the manifest, one for the unmanaged tools, a tick");
+        assert_eq!(
+            r.fake.w().observe_many_calls,
+            3,
+            "one a tick: the manifest's units and the unmanaged tools together (fix 2b)"
+        );
         assert!(times_seen(&r, &extra).iter().sum::<u64>() > before, "the rotation stopped");
     }
 
@@ -5954,11 +5961,162 @@ mod unmanaged_tools {
             r.ticks(3);
             r.fake.w().observe_many_calls
         };
-        // Each tick: the manifest, the combined command (fails), the
-        // always-observed chunk, and the rotation only if the budget is left.
-        assert_eq!(commands(&mut r, 0), 12, "cheap: the rotation runs");
+        // Each tick: the first batch with the unmanaged tools (fails as a
+        // whole), the manifest's units again without them (fix 2b), then as
+        // before: the combined command (fails), the always-observed chunk,
+        // and the rotation only if the budget is left.
+        assert_eq!(commands(&mut r, 0), 15, "cheap: the rotation runs");
         let half = crate::hold::UNMANAGED_BUDGET.0 / 2 + 50;
-        assert_eq!(commands(&mut r, half), 9, "the failed combined command and the chunk spent the budget");
+        assert_eq!(commands(&mut r, half), 12, "the failed combined command and the chunk spent the budget");
+    }
+
+    /// The fallback after a failed batch keeps fix 2's boundary: tools that
+    /// fill one `systemctl show` exactly are tried in one combined command
+    /// before being asked apart.
+    #[test]
+    fn after_a_failed_batch_a_full_batch_is_still_tried_combined() {
+        let (mut r, _) = many(SPLIT - 1);
+        r.ticks(6);
+        assert_eq!(latched(&r), SPLIT - 1);
+        let extra: Vec<UnitId> =
+            (0..crate::hold::UNMANAGED_OBSERVE_PER_TICK).map(|i| UnitId::service(&format!("x@{i:02}"))).collect();
+        {
+            let mut w = r.fake.w();
+            let now = w.now;
+            for u in &extra {
+                w.units.insert(u.clone(), UnitSim::active(now));
+            }
+        }
+        r.core.network_tools = Some(["t@".to_string(), "x@".to_string()].into_iter().collect());
+        r.ticks(2);
+        r.fake.w().batch_poison.insert(extra[0].clone());
+        r.fake.w().observe_many_calls = 0;
+        r.ticks(3);
+        // Each tick: the batch (fails), the manifest alone, the combined
+        // command (fails), the always-observed chunk, the rotation (fails).
+        assert_eq!(r.fake.w().observe_many_calls, 15);
+    }
+
+    /// D27 fix 2b (owner decision, Dec 6), 1: an idle tick with unmanaged
+    /// tools, always-observed and rotating, is one `systemctl show`: they
+    /// ride in the manifest's batch.
+    #[test]
+    fn an_idle_tick_is_one_systemctl_show() {
+        let (mut r, _) = many(5);
+        r.ticks(4);
+        let extra: Vec<UnitId> = (0..10).map(|i| UnitId::service(&format!("x@{i:02}"))).collect();
+        {
+            let mut w = r.fake.w();
+            let now = w.now;
+            for u in &extra {
+                w.units.insert(u.clone(), UnitSim::active(now));
+            }
+        }
+        r.core.network_tools = Some(["t@".to_string(), "x@".to_string()].into_iter().collect());
+        r.ticks(3);
+        {
+            let mut w = r.fake.w();
+            w.observe_many_calls = 0;
+            w.observe_single_calls = 0;
+            w.observe_counts.clear();
+        }
+        r.ticks(5);
+        let w = r.fake.w();
+        assert_eq!(w.observe_many_calls, 5, "one systemctl show a tick");
+        assert_eq!(w.observe_single_calls, 0);
+        assert!(extra.iter().all(|u| w.observe_counts.get(u).copied().unwrap_or(0) >= 1), "the rotation went on");
+    }
+
+    /// Rotating tools `x@00`..`x@NN` (running, protecting nothing) beside
+    /// `t@0`; returns the rig and their names.
+    fn rotating(n: usize) -> (Rig, Vec<UnitId>) {
+        let mut r = rig("x@", "x@00", false);
+        let names: Vec<UnitId> = (0..n).map(|i| UnitId::service(&format!("x@{i:02}"))).collect();
+        {
+            let mut w = r.fake.w();
+            let now = w.now;
+            for u in &names {
+                w.units.insert(u.clone(), UnitSim::active(now));
+            }
+        }
+        r.ticks(14);
+        (r, names)
+    }
+
+    /// Fix 2b, 2: the batch's tools are chosen from the previous tick's
+    /// holds, so a host hold that appeared this tick (OnFailure=, say) on a
+    /// tool the batch did not read is read in the same tick, in a command of
+    /// its own.
+    #[test]
+    fn a_host_hold_that_appears_this_tick_is_read_the_same_tick() {
+        let (mut r, names) = rotating(20);
+        r.fake.w().observe_counts.clear();
+        r.ticks(1);
+        // A tool read this tick: with 20 rotating, 8 a tick, the next tick's
+        // batch does not read it.
+        let h = names.iter().find(|u| r.fake.w().observe_counts.contains_key(*u)).expect("one was read").clone();
+        r.fake.w().held.insert(h.clone());
+        {
+            let mut w = r.fake.w();
+            w.observe_counts.clear();
+            w.observe_many_calls = 0;
+        }
+        r.ticks(1);
+        let w = r.fake.w();
+        assert!(w.observe_counts.get(&h).copied().unwrap_or(0) >= 1, "the newly held tool was not read this tick");
+        assert_eq!(w.observe_many_calls, 2, "the batch, and one command for what it missed");
+    }
+
+    /// Fix 2b, 3: an instance found this tick (netwatch's footprint, the
+    /// listing's trigger) is read in the same tick.
+    #[test]
+    fn a_new_instance_is_read_the_tick_it_is_found() {
+        let (mut r, _) = rotating(3);
+        let new = UnitId::service("x@new");
+        {
+            let mut w = r.fake.w();
+            let now = w.now;
+            w.units.insert(new.clone(), UnitSim::active(now));
+            w.observe_counts.clear();
+        }
+        r.ticks(1);
+        assert!(r.core.unmanaged.contains(&new), "found");
+        assert!(r.fake.w().observe_counts.get(&new).copied().unwrap_or(0) >= 1, "found but not read this tick");
+    }
+
+    /// Fix 2b, 4: the batch reads early in the tick; a tool it read stopped
+    /// that starts before the hold decision is let off by the hold's second
+    /// look (`started_now`): no hold, no alarm.
+    #[test]
+    fn a_tool_that_starts_after_the_batch_is_let_off_by_the_second_look() {
+        let work = UnitId::service("openvpn@work");
+        let mut r = rig("openvpn@", "openvpn@work", true);
+        r.ticks(6);
+        assert_eq!(r.core.unmanaged_latch.get(&work), Some(&true), "precondition: latched protecting");
+        r.fake.w().stop_out_of_band(&work);
+        // Started again just after the batch read it stopped.
+        r.fake.w().set_after_observe.insert(work.clone(), Observed::Active);
+        r.ticks(1);
+        assert!(!r.fake.w().held.contains(&work), "held on the batch's stale read: {:?}", r.core.notices);
+        assert_eq!(says(&r, &alarm_text("openvpn@work")), 0, "{:?}", r.core.notices);
+        assert!(r.core.ledger().holds().is_empty());
+    }
+
+    /// Fix 2b, 5: the batch now reads a tool before netwatch is read, not
+    /// after. A tool read running that stops in between has no footprint by
+    /// netwatch's read, which counts as protecting (fail closed), so it is
+    /// latched protecting and its stop is held: the swap fails closed.
+    #[test]
+    fn the_latch_stays_fail_closed_when_the_tool_stops_between_the_batch_and_netwatch() {
+        let x = UnitId::service("x@00");
+        let (mut r, _) = rotating(1);
+        assert_eq!(r.core.unmanaged_latch.get(&x), Some(&false), "precondition: seen running, protecting nothing");
+        // Stopped (SIGTERM) just after the batch read it running.
+        r.fake.w().signal_after_observe.insert(x.clone(), 15);
+        r.ticks(1);
+        assert_eq!(r.core.unmanaged_latch.get(&x), Some(&true), "latched protecting: no footprint at netwatch's read");
+        r.ticks(2);
+        assert!(r.fake.w().held.contains(&x), "its stop is held, fail closed: {:?}", r.core.notices);
     }
 
     /// The boundary: always-observed tools and the rotation's that fill one
@@ -5985,8 +6143,8 @@ mod unmanaged_tools {
             drop(r);
             n
         };
-        assert_eq!(commands(SPLIT - 1), 6, "a full batch: one command for the unmanaged tools");
-        assert_eq!(commands(SPLIT), 9, "one past it: two");
+        assert_eq!(commands(SPLIT - 1), 3, "a full batch: in the manifest's command (fix 2b)");
+        assert_eq!(commands(SPLIT), 9, "one past it: apart, in two of their own");
     }
 
     mod props {
