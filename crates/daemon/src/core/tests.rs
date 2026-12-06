@@ -2965,6 +2965,60 @@ fn hold_alarms(r: &Rig, u: &UnitId) -> usize {
     r.core.notices.iter().filter(|n| **n == crate::hold::alarm(u)).count()
 }
 
+/// D27/#124 (the vm-netsec timing): when a held network tool is killed, the
+/// hold alarm comes in the first tick that sees it failed, the hold stands
+/// every tick until the repair, and the restart comes no earlier than the
+/// alarm and within `OPEN_AFTER` ticks of it (the incident opens after that
+/// many divergent observations). The same at main and on #124's head:
+/// #124 changed no alarm, incident or repair rule.
+fn alarm_then_restart(kill_inside_a_tick: bool, slow_probes: bool) {
+    let web = UnitId::service("gym-web");
+    let mut r = rig_with_network_tool(true, true);
+    r.ticks(3);
+    if kill_inside_a_tick {
+        // After this tick's read, as the VM's kill lands.
+        r.fake.w().signal_after_observe.insert(web.clone(), 9);
+    } else {
+        r.fake.w().kill(&web);
+    }
+    if slow_probes {
+        // The held tunnel's probes time out: a 10 s probe batch.
+        r.fake.w().probe_batch_ms = 10_000;
+    }
+    let (mut alarm_tick, mut restart_tick) = (None, None);
+    for t in 1..=20u8 {
+        r.ticks(1);
+        if alarm_tick.is_none() && hold_alarms(&r, &web) >= 1 {
+            alarm_tick = Some(t);
+        }
+        if restart_tick.is_none() && r.calls("restart(service:gym-web)") >= 1 {
+            restart_tick = Some(t);
+        }
+        if restart_tick.is_none() && alarm_tick.is_some() {
+            assert!(r.fake.w().held.contains(&web), "tick {t}: not held before the repair");
+        }
+    }
+    // A kill after a tick's read is seen by a later observation in the same
+    // tick (a re-observation or a second look), so either way the first tick.
+    assert_eq!(alarm_tick, Some(1), "the alarm, in the first tick that sees the kill: {:?}", r.core.notices);
+    let (a, re) = (alarm_tick.unwrap(), restart_tick.expect("never restarted"));
+    assert!(
+        (a..=a + planarian_incident::OPEN_AFTER).contains(&re),
+        "restart tick {re}, alarm tick {a}: not within OPEN_AFTER ({})",
+        planarian_incident::OPEN_AFTER
+    );
+}
+
+#[test]
+fn a_killed_held_tool_is_alarmed_then_restarted_within_open_after_ticks() {
+    alarm_then_restart(false, false);
+}
+
+#[test]
+fn a_killed_held_tool_in_slow_ticks_is_alarmed_then_restarted_within_open_after_ticks() {
+    alarm_then_restart(true, true);
+}
+
 /// Killed outside Planarian (SIGKILL; OnFailure= holds it): a fault, never
 /// the inferred intent of the residue rule. Restarted at once without
 /// asking, alarmed once, and the hold lifts once it is back.
