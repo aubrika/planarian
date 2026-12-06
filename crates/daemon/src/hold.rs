@@ -88,11 +88,7 @@ pub fn unmanaged_set(
     if !templates.is_empty() {
         match listed {
             Some(all) => {
-                want.extend(
-                    all.iter()
-                        .filter(|u| templates.iter().any(|t| u.name.starts_with(t.as_str()) && u.name.len() > t.len()))
-                        .cloned(),
-                );
+                want.extend(all.iter().filter(|u| instance_of_a_tool(u, tools)).cloned());
             }
             None => want.extend(previous.iter().filter(|u| u.name.contains('@')).cloned()),
         }
@@ -100,6 +96,18 @@ pub fn unmanaged_set(
     want.retain(|u| !defs.contains_key(u) && held_by(u).is_none());
     want
 }
+
+/// Whether `u` is an instance of one of `tools`' templates (`prefix@`): its
+/// name extends the template's (an instance is longer than the template's own
+/// name). The one rule for `unmanaged_set` and the listing's trigger.
+pub fn instance_of_a_tool(u: &UnitId, tools: &BTreeSet<String>) -> bool {
+    tools.iter().any(|t| t.ends_with('@') && u.name.starts_with(t.as_str()) && u.name.len() > t.len())
+}
+
+/// How often systemd's units are listed to find template instances when
+/// nothing else asks for it (`Core::refresh_unmanaged`; D27, owner decision
+/// Dec 6): 12 ticks.
+pub const UNMANAGED_LIST_EVERY: planarian_schema::Millis = planarian_schema::Millis(12 * planarian_state::TICK.0);
 
 /// What the hold code is to read of an unmanaged tool, from what the backend
 /// saw. It has no manifest unit, so there is no Running to compare against:

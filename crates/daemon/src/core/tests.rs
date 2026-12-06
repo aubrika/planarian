@@ -5523,19 +5523,140 @@ mod unmanaged_tools {
     }
 
     /// `observe` runs several times a tick; systemd's unit list is a command,
-    /// so it is read once a tick, not on each observe.
+    /// so it is read at most once a tick, not on each observe: every tick
+    /// while netwatch cannot name every footprint (fail closed), and, while it
+    /// can, not at all within `UNMANAGED_LIST_EVERY` of the last (D27).
     #[test]
     fn the_unit_list_is_read_once_a_tick() {
         let mut r = rig("openvpn@", "openvpn@work", true);
-        let before = r.fake.w().list_calls;
-        for _ in 0..4 {
-            r.ticks(1);
-            let _ = r.core.observe();
-            let _ = r.core.observe();
-        }
-        let calls = r.fake.w().list_calls - before;
+        let lists = |r: &mut Rig| {
+            let before = r.fake.w().list_calls;
+            for _ in 0..4 {
+                r.ticks(1);
+                let _ = r.core.observe();
+                let _ = r.core.observe();
+            }
+            r.fake.w().list_calls - before
+        };
+        r.fake.w().footprints_untrusted = true;
+        let calls = lists(&mut r);
         assert!(calls <= 4, "{calls} lists in 4 ticks");
-        assert!(calls >= 3, "{calls}: it is still read");
+        assert!(calls >= 3, "{calls}: fail closed, it is read every tick");
+        r.fake.w().footprints_untrusted = false;
+        r.ticks(1);
+        assert_eq!(lists(&mut r), 0, "netwatch names every footprint: no list within 60 s of the last");
+    }
+
+    /// D27 (owner decision, Dec 6): with netwatch naming every footprint and
+    /// no instance it does not know, systemd's units are listed once every
+    /// `UNMANAGED_LIST_EVERY` (12 ticks), not every tick.
+    #[test]
+    fn the_unit_list_is_read_every_twelve_ticks_when_nothing_asks_for_it() {
+        let mut r = rig("openvpn@", "openvpn@work", true);
+        r.ticks(13);
+        let before = r.fake.w().list_calls;
+        r.ticks(48);
+        let calls = r.fake.w().list_calls - before;
+        assert_eq!(calls, 4, "{calls} lists in 48 ticks (one per 12)");
+        assert!(r.core.unmanaged.contains(&UnitId::service("openvpn@work")));
+    }
+
+    /// D27 trigger (b): a new instance of a template tool has a footprint as
+    /// soon as it runs, whether it protects or not, so it is listed and known
+    /// within a tick, as by listing every tick; and a stop of it is then held
+    /// and alarmed as before.
+    #[test]
+    fn a_new_instance_with_a_footprint_is_found_within_a_tick() {
+        use planarian_fake::UnitSim;
+        let mut r = rig("openvpn@", "openvpn@work", true);
+        r.ticks(13);
+        let home = UnitId::service("openvpn@home");
+        {
+            let mut w = r.fake.w();
+            let now = w.now;
+            w.units.insert(home.clone(), UnitSim::active(now));
+            w.steers_traffic(&home);
+        }
+        let before = r.fake.w().list_calls;
+        r.ticks(1);
+        assert_eq!(r.fake.w().list_calls - before, 1, "listed at once");
+        assert!(r.core.unmanaged.contains(&home), "found within a tick");
+        // Known now: no further list until the next due one.
+        let before = r.fake.w().list_calls;
+        r.ticks(5);
+        assert_eq!(r.fake.w().list_calls - before, 0);
+        // It is watched: a kill is held and alarmed.
+        r.ticks(6);
+        r.fake.w().kill(&home);
+        r.ticks(6);
+        assert!(r.fake.w().held.contains(&home), "{:?}", r.core.notices);
+        assert_eq!(says(&r, &alarm_text("openvpn@home")), 1, "{:?}", r.core.notices);
+    }
+
+    /// D27: an instance of a template tool that Planarian manages has a
+    /// footprint too; it is no unknown instance, and does not make systemd's
+    /// units be listed every tick.
+    #[test]
+    fn a_managed_instance_with_a_footprint_does_not_list_every_tick() {
+        use planarian_fake::UnitSim;
+        let store = MemStore::new(8 << 20);
+        let fake = gym_world(store.clone());
+        let corp = UnitId::service("vpn@corp");
+        {
+            let mut w = fake.w();
+            let mut def = w.base_units[&UnitId::service("gym-web")].clone();
+            def.id = corp.clone();
+            for g in w.gens.values_mut() {
+                g.eval.network_tools.insert("vpn@".to_string());
+                g.eval.units.insert(corp.clone(), def.clone());
+            }
+            w.base_units.insert(corp.clone(), def);
+            let now = w.now;
+            w.units.insert(corp.clone(), UnitSim::active(now));
+            w.steers_traffic(&corp);
+            w.alive.insert(100);
+        }
+        let mut j = Journal::open(store).unwrap();
+        j.append(fake.w().now, Record::KnownGood(GenerationId(1))).unwrap();
+        let core = Core::start(j, fake.clone(), OwnerId::Daemon { pid: 100, boot_id: Hash::ZERO }, config());
+        let mut r = Rig { fake, core };
+        r.ticks(13);
+        assert!(r.core.asm.defs().contains_key(&corp), "precondition: managed");
+        assert!(!r.core.unmanaged.contains(&corp));
+        assert!(r.fake.footprint_units().is_some_and(|f| f.contains(&corp)), "precondition: a footprint");
+        let before = r.fake.w().list_calls;
+        r.ticks(24);
+        assert_eq!(r.fake.w().list_calls - before, 2, "one list per 12 ticks");
+    }
+
+    /// D27, the widened case the owner accepted: an instance that ran and
+    /// failed between two ticks, its footprint gone, is not seen by netwatch;
+    /// the next due listing finds it, within `UNMANAGED_LIST_EVERY` (12
+    /// ticks), and, nothing being latched for it, it is held (fail closed).
+    #[test]
+    fn an_instance_that_died_between_ticks_is_found_by_the_next_due_list() {
+        use planarian_fake::UnitSim;
+        let mut r = rig("openvpn@", "openvpn@work", true);
+        r.ticks(13);
+        let gone = UnitId::service("openvpn@brief");
+        {
+            let mut w = r.fake.w();
+            let now = w.now;
+            w.units.insert(gone.clone(), UnitSim::active(now));
+            w.kill(&gone);
+        }
+        let mut found = None;
+        for t in 1..=13 {
+            r.ticks(1);
+            if r.core.unmanaged.contains(&gone) {
+                found = Some(t);
+                break;
+            }
+        }
+        let t = found.expect("never found");
+        assert!(t <= 12, "found after {t} ticks");
+        r.ticks(6);
+        assert!(r.fake.w().held.contains(&gone), "fail closed: held once found: {:?}", r.core.notices);
     }
 
     /// How a unit ended is asked of the backend only for one that is not

@@ -189,6 +189,14 @@ pub fn observe_many_from(names: &[String], ok: bool, stdout: &str, tail: &str, n
         .collect()
 }
 
+/// `footprint_units` from what netwatch's directory holds: the units it has
+/// a footprint for, or None unless the watch is attached and nothing stands
+/// unattributed (an unreadable directory reads as a watch not attached).
+pub fn footprint_units_from(view: &planarian_backend_netwatch::FootprintView) -> Option<BTreeSet<UnitId>> {
+    let attached = matches!(view.watch, planarian_backend_netwatch::WatchState::Attached { .. });
+    (attached && view.unattributed.is_empty()).then(|| view.units.keys().map(|n| UnitId::service(n)).collect())
+}
+
 /// A unit file that belongs to the generation: in the store (directly or
 /// through /etc's links into it), written by a systemd generator, transient,
 /// or none at all (scopes, slices, devices, mounts systemd makes up).
@@ -275,6 +283,10 @@ impl UnitBackend for Systemd {
             .ok_or_else(|| Outcome::Unknown("no /proc/uptime".into()))?;
         Ok(planarian_backend_netwatch::read(std::path::Path::new(planarian_backend_netwatch::DIR))
             .protecting(tools, now))
+    }
+    fn footprint_units(&self) -> Option<BTreeSet<UnitId>> {
+        // The files netwatch writes (no command).
+        footprint_units_from(&planarian_backend_netwatch::read(std::path::Path::new(planarian_backend_netwatch::DIR)))
     }
     fn observe(&self, id: &UnitId) -> Result<Observed, Outcome> {
         let name = unit_name(id);
@@ -921,6 +933,30 @@ ExecMainStatus=0
         }
         let failed = observe_many_from(&ns, false, "", "Failed to connect to bus", Timestamp(0));
         assert!(failed.iter().all(|a| a.restarts == Restarts::NotAsked), "{failed:?}");
+    }
+
+    /// D27: the footprints name the units only while the watch is attached
+    /// and nothing stands unattributed; otherwise None (the caller lists
+    /// systemd's units every tick, fail closed). An unreadable directory reads
+    /// as a watch not attached.
+    #[test]
+    fn footprint_units_are_named_only_by_an_attached_watch_with_nothing_unattributed() {
+        use planarian_backend_netwatch::{Footprint, FootprintView, WatchState};
+        let units = ["openvpn@work", "wg-quick-wg0"].map(|n| (n.to_string(), Footprint::default())).into();
+        let mut v = FootprintView { watch: WatchState::Attached { at: 1 }, unattributed: vec![], units };
+        assert_eq!(
+            footprint_units_from(&v),
+            Some([UnitId::service("openvpn@work"), UnitId::service("wg-quick-wg0")].into())
+        );
+        v.unattributed = vec!["Route default: no unit made it".into()];
+        assert_eq!(footprint_units_from(&v), None, "a change stands unattributed");
+        v.unattributed.clear();
+        v.watch = WatchState::Failed { reason: "no BTF".into() };
+        assert_eq!(footprint_units_from(&v), None, "the watch failed");
+        v.watch = WatchState::Unknown;
+        assert_eq!(footprint_units_from(&v), None, "the watch unknown");
+        let unreadable = planarian_backend_netwatch::read(std::path::Path::new("/nonexistent/planarian-netwatch"));
+        assert_eq!(footprint_units_from(&unreadable), None, "an unreadable directory");
     }
 
     /// A crashed unit waiting out its `RestartSec` is `ActiveState=activating`

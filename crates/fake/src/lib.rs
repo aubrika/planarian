@@ -289,6 +289,11 @@ pub struct World {
     /// The footprint files cannot be read (`UnitBackend::protecting` is an
     /// `Err`): the daemon counts every network tool as protecting.
     pub protecting_unreadable: bool,
+    /// `footprint_units` says None (the watch not attached, or a change
+    /// unattributed) while the rest of netwatch reads normally.
+    pub footprints_untrusted: bool,
+    /// How many times `footprint_units` was asked.
+    pub footprint_reads: u64,
     /// A hold's start takes this long (a slow or stuck `systemctl start`):
     /// every hold call gives up after its wait, the fake clock advanced by
     /// that much, and the hold lands later, as systemd's job would.
@@ -909,6 +914,22 @@ impl UnitBackend for Fake {
 
     /// §12d: the scripted footprints (`footprint_view`), read as the Linux
     /// side reads the files.
+    fn footprint_units(&self) -> Option<BTreeSet<UnitId>> {
+        // As the real one reads netwatch's files: every system service that
+        // has a footprint now (a template instance only while it runs).
+        let units: Vec<UnitId> = {
+            let mut w = self.w();
+            w.footprint_reads += 1;
+            if w.protecting_unreadable || w.footprints_untrusted {
+                return None;
+            }
+            w.units.keys().filter(|u| u.kind == UnitKind::Service && u.scope == Scope::System).cloned().collect()
+        };
+        let view = self.footprint_view(&units);
+        let attached = matches!(view.watch, planarian_backend_netwatch::WatchState::Attached { .. });
+        (attached && view.unattributed.is_empty()).then(|| view.units.keys().map(|n| UnitId::service(n)).collect())
+    }
+
     fn protecting(&self, tools: &[UnitId]) -> Result<BTreeSet<UnitId>, Outcome> {
         if self.w().protecting_unreadable {
             return Err(Outcome::Unknown("the footprint files cannot be read (scripted)".into()));

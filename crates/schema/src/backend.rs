@@ -170,6 +170,15 @@ pub trait UnitBackend {
     fn protecting(&self, _tools: &[UnitId]) -> Result<BTreeSet<UnitId>, Outcome> {
         Err(Outcome::Unknown("no netwatch".into()))
     }
+    /// The units netwatch holds a footprint for now (a plain network tool
+    /// always, a template's instance while it runs), so a new instance is
+    /// seen without listing systemd's units (D27). None when that cannot be
+    /// trusted to name every one: the watch is not attached, a change stands
+    /// unattributed, or the footprints cannot be read. The default is None: a
+    /// backend without netwatch lists every tick.
+    fn footprint_units(&self) -> Option<BTreeSet<UnitId>> {
+        None
+    }
     fn list(&self) -> Result<Vec<UnitId>, Outcome>;
     /// Start an agent (§11, §16): the transient unit `planarian-agent-<name>`,
     /// under a dynamic uid of its own. Returns the started unit's instance

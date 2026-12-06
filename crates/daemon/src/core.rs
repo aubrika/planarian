@@ -700,13 +700,40 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             }
         }
         let Some(tools) = self.network_tools.clone() else { return };
-        // `observe` runs several times a tick, and listing systemd's units is
-        // a command: once a tick is enough (a failed list stays failed that
-        // long, and keeps the previous instances).
+        // Listing systemd's units is a command, and it is what finds a
+        // template's instances. It runs at most once a tick (`observe` runs
+        // several times a tick; a failed list stays failed that long, and
+        // keeps the previous instances), and then only when one is due
+        // (D27, owner decision Dec 6; SPEC §12d SPEC-NETSEC-UNMANAGED):
+        // - every `UNMANAGED_LIST_EVERY` (12 ticks, 60 s);
+        // - when netwatch has a footprint for an instance of a template tool
+        //   that is neither unmanaged-known nor managed: a running instance
+        //   has a footprint whether it protects or not, so one is found
+        //   within a tick of starting, as by listing every tick;
+        // - every tick while netwatch cannot name every footprint (the watch
+        //   not attached, a change unattributed, the files unreadable): fail
+        //   closed, as before.
+        // The widened case, accepted by the owner: an instance that starts,
+        // protects and fails between two ticks, its footprint gone by the
+        // next read, is found (and, nothing being latched for it, held, fail
+        // closed) by the next due listing, up to 60 s later than by listing
+        // every tick.
         let now = self.b.clock().now();
         let listed = if tools.iter().any(|t| t.ends_with('@')) {
             match &self.unmanaged_listed {
                 Some((at, l)) if now.0 < at.0 + planarian_state::TICK.0 => l.clone(),
+                Some((at, l))
+                    if now.0 < at.0 + crate::hold::UNMANAGED_LIST_EVERY.0
+                        && self.b.units().footprint_units().is_some_and(|fp| {
+                            !fp.iter().any(|u| {
+                                crate::hold::instance_of_a_tool(u, &tools)
+                                    && !self.unmanaged.contains(u)
+                                    && !defs.contains_key(u)
+                            })
+                        }) =>
+                {
+                    l.clone()
+                }
                 _ => {
                     let l = self.b.units().list().ok();
                     self.unmanaged_listed = Some((now, l.clone()));
