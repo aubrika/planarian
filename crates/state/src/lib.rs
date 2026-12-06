@@ -40,7 +40,9 @@ pub const TICK_BUDGET: Millis = Millis(500);
 /// much of the fallback is spent: the units not reached stay `Unknown`. The
 /// budget bounds the number of calls, not the last one: with systemd hung a
 /// tick costs about 20 s (the batch's 10 s timeout, plus one single call of up
-/// to 10 s started inside the budget), not a timeout per unit; a persistent bad
+/// to 10 s started inside the budget; or, when the daemon's unmanaged tools
+/// ride in the batch, the manifest's re-ask without them, charged to this
+/// budget, and no single call), not a timeout per unit; a persistent bad
 /// name costs N + 1 processes a tick (the batch and each unit alone) for as long
 /// as it lasts.
 pub const BATCH_FALLBACK_BUDGET: Millis = Millis::secs(5);
@@ -330,6 +332,9 @@ impl Assembler {
         let failed_whole = |answers: &[planarian_schema::UnitAnswer]| {
             answers.len() > 1 && answers.iter().all(|a| matches!(a.observed, Err(planarian_schema::Outcome::Failed(_))))
         };
+        // The fallback's budget starts before any re-ask, so a hung systemd
+        // costs a tick what it did before the extras rode in the batch.
+        let mut started = None;
         let mut answers = if ids.is_empty() && extra.is_empty() {
             vec![]
         } else {
@@ -341,6 +346,12 @@ impl Assembler {
                 // An extra unit `systemctl show` cannot handle must not blind
                 // the manifest: the manifest's units are asked again without
                 // them, and the caller asks its own (`extra_answers` None).
+                // The re-ask is charged to `BATCH_FALLBACK_BUDGET`: if systemd
+                // is hung (a timeout or a bus error fails the batch as a whole
+                // too), it spends the budget and no unit is then asked alone,
+                // so the tick costs the batch's timeout and one more, as
+                // before (D28).
+                started = Some(b.clock().now());
                 answers = if ids.is_empty() { vec![] } else { b.units().observe_many(&ids) };
             } else {
                 let theirs = answers.split_off(ids.len());
@@ -354,7 +365,7 @@ impl Assembler {
             // manifest, so each is asked alone, within `BATCH_FALLBACK_BUDGET`.
             if failed_whole(&answers) {
                 // (The one-at-a-time answers read no restart count.)
-                let started = b.clock().now();
+                let started = started.unwrap_or_else(|| b.clock().now());
                 for (id, first) in ids.iter().zip(answers) {
                     let spent = b.clock().now().0.saturating_sub(started.0);
                     let r = if spent < BATCH_FALLBACK_BUDGET.0 { b.units().observe(id) } else { first.observed };

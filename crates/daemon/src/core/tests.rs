@@ -5277,8 +5277,11 @@ mod unmanaged_tools {
         const N: usize = 100;
         let cap = crate::hold::UNMANAGED_OBSERVE_PER_TICK as u64;
         let (mut r, names) = many(N);
-        // The first tick after they appear has seen at most `cap` of them (and t@0).
-        assert!(latched(&r) as u64 <= 1 + cap, "{} latched at once", latched(&r));
+        // They protect traffic, so each is read the tick it is found (exempt
+        // from the cap on found instances, #124 review): all latched at once.
+        // (Found ones that protect nothing are capped:
+        // `found_instances_that_protect_are_all_read_and_the_others_capped`.)
+        assert_eq!(latched(&r), N, "protecting instances read the tick they are found");
         // Warming up: a tick looks at the latched ones plus at most `cap` new.
         for _ in 0..N.div_ceil(cap as usize) + 2 {
             let seen_now = latched(&r) as u64;
@@ -6082,6 +6085,33 @@ mod unmanaged_tools {
         r.ticks(1);
         assert!(r.core.unmanaged.contains(&new), "found");
         assert!(r.fake.w().observe_counts.get(&new).copied().unwrap_or(0) >= 1, "found but not read this tick");
+    }
+
+    /// Fix 2b, 3 (#124 review): of the instances found in one tick, every
+    /// one netwatch counts as protecting is read that tick, and at most
+    /// `UNMANAGED_OBSERVE_PER_TICK` of the others, the rest by the rotation.
+    #[test]
+    fn found_instances_that_protect_are_all_read_and_the_others_capped() {
+        let (mut r, _) = rotating(1);
+        let cap = crate::hold::UNMANAGED_OBSERVE_PER_TICK;
+        let steering: Vec<UnitId> = (0..10).map(|i| UnitId::service(&format!("x@s{i:02}"))).collect();
+        let quiet: Vec<UnitId> = (0..10).map(|i| UnitId::service(&format!("x@q{i:02}"))).collect();
+        {
+            let mut w = r.fake.w();
+            let now = w.now;
+            for u in steering.iter().chain(&quiet) {
+                w.units.insert(u.clone(), UnitSim::active(now));
+            }
+            for u in &steering {
+                w.steers_traffic(u);
+            }
+            w.observe_counts.clear();
+        }
+        r.ticks(1);
+        let w = r.fake.w();
+        let read = |u: &UnitId| w.observe_counts.get(u).copied().unwrap_or(0) >= 1;
+        assert!(steering.iter().all(read), "a protecting instance waited for the rotation");
+        assert_eq!(quiet.iter().filter(|u| read(u)).count(), cap, "the others: the cap");
     }
 
     /// Fix 2b, 4: the batch reads early in the tick; a tool it read stopped

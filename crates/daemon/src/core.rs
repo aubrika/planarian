@@ -1155,8 +1155,9 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
         // answers are applied here; a tool that is standing or always looked
         // at *now* but was not in that batch (a host hold that appeared this
         // tick, a tool netwatch reports protecting now), and an instance
-        // found this tick (`refresh_unmanaged`'s trigger; at most
-        // `UNMANAGED_OBSERVE_PER_TICK` of them a tick), are read now, in
+        // found this tick (`refresh_unmanaged`'s trigger: each one netwatch
+        // counts as protecting, and at most `UNMANAGED_OBSERVE_PER_TICK` of
+        // the others a tick, the rest by the rotation), are read now, in
         // a command of their own: on an idle tick there are none, and the
         // tick is one `systemctl show`. What this changes: the batch's read
         // can be earlier than the hold decision by what runs between (the
@@ -1171,15 +1172,21 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
                 pick.ids.iter().filter(|u| self.unmanaged.contains(*u) && answers.contains_key(*u)).cloned().collect();
             let results: Vec<planarian_schema::UnitAnswer> = read.iter().filter_map(|u| answers.remove(u)).collect();
             self.apply_unmanaged(&mut s, &mut defs, &read, results);
-            // Instances found this tick: at most the rotation's number of
-            // them (a hundred appearing at once rotate in, as before; the
-            // cost a tick does not grow with them, #106).
-            let found: Vec<UnitId> = self
+            // Instances found this tick: every one netwatch counts as
+            // protecting now (a protecting tool's stop must be held without
+            // waiting for the rotation; one with no footprint counts, fail
+            // closed), and at most the rotation's number of the others (a
+            // hundred that protect nothing appearing at once rotate in, as
+            // before: the cost a tick does not grow with them, #106).
+            let (protecting, others): (Vec<UnitId>, Vec<UnitId>) = self
                 .unmanaged
                 .difference(&pick.from)
                 .filter(|u| !chosen.contains(*u))
-                .take(crate::hold::UNMANAGED_OBSERVE_PER_TICK)
                 .cloned()
+                .partition(|u| s.protecting.contains(u));
+            let found: Vec<UnitId> = protecting
+                .into_iter()
+                .chain(others.into_iter().take(crate::hold::UNMANAGED_OBSERVE_PER_TICK))
                 .collect();
             let missing: Vec<UnitId> = chosen
                 .iter()

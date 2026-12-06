@@ -778,3 +778,34 @@ fn an_extra_unit_that_fails_the_batch_does_not_blind_the_manifest() {
         assert_eq!(s.units.get(u).map(|x| &x.0), Some(o), "{u}: read as before");
     }
 }
+
+/// #124 review: a hung systemd (every command fails as a whole after its
+/// timeout) costs a tick no more with the daemon's extra units in the batch
+/// than without them (at 77b1485): the manifest's re-ask without the extras
+/// is charged to `BATCH_FALLBACK_BUDGET`, so it replaces the one single call
+/// that budget allowed, and does not add to it (D28: about 20 s).
+#[test]
+fn a_hung_systemd_costs_no_more_with_extra_units_in_the_batch() {
+    let cost = |extras: bool| {
+        let (fake, mut a) = rig();
+        tick(&fake, &mut a);
+        tick(&fake, &mut a);
+        let vpn = UnitId::service("some-vpn");
+        {
+            let mut w = fake.w();
+            let now = w.now;
+            w.units.insert(vpn.clone(), planarian_fake::UnitSim::active(now));
+            // A manifest unit fails the batch every time, and every command
+            // takes the query timeout: systemd hung, as far as a tick sees.
+            w.batch_poison.insert(UnitId::service("gym-web"));
+            w.command_cost = Millis::secs(10);
+        }
+        a.extra = if extras { vec![vpn] } else { vec![] };
+        let t0 = fake.w().now;
+        tick(&fake, &mut a);
+        fake.w().now.0 - t0.0 - TICK.0
+    };
+    let (without, with) = (cost(false), cost(true));
+    assert_eq!(without, 20_000, "precondition: the batch and one single call (D28)");
+    assert!(with <= without, "a hung systemd costs {with} ms with extras, {without} ms without");
+}
