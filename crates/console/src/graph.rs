@@ -166,6 +166,7 @@ pub fn state_words(n: &GraphNode) -> (&'static str, Tone) {
         // A hold helper is active exactly while it holds its unit's traffic.
         return match &n.health {
             S::Failed(_) => ("hold failed", Tone::Bad),
+            S::Degraded(_) => ("hold unhealthy", Tone::Attention),
             S::Transitioning => ("hold changing", Tone::Attention),
             _ if n.observed.starts_with("Active") => ("holding traffic", Tone::Bad),
             _ => ("not holding", Tone::Quiet),
@@ -320,9 +321,11 @@ pub fn detail(r: &ConsoleReport, n: &GraphNode) -> Detail {
 }
 
 /// The units the graph shows. Planarian's own hold helpers are hidden unless
-/// asked for, except the ones that are themselves in trouble (failed, unhealthy
-/// or changing) and any whose unit has no box of its own (an unmanaged network
-/// tool): those are the only place the problem or the hold can be seen.
+/// asked for, except two kinds: a helper that is itself in trouble (failed,
+/// unhealthy or changing), and a helper that is holding traffic for a unit with
+/// no box of its own (an unmanaged network tool): there the helper is the only
+/// place the hold can be seen. An idle helper of such a unit stays hidden, and
+/// so does a helper of a unit with a box (that box says "traffic held").
 pub fn visible(r: &ConsoleReport, show_internal: bool) -> Vec<&GraphNode> {
     let present: BTreeSet<&UnitId> = r.nodes.iter().map(|n| &n.unit).collect();
     r.nodes
@@ -331,7 +334,7 @@ pub fn visible(r: &ConsoleReport, show_internal: bool) -> Vec<&GraphNode> {
             show_internal
                 || !is_internal(&n.unit)
                 || matches!(n.health, UnitStatus::Failed(_) | UnitStatus::Degraded(_) | UnitStatus::Transitioning)
-                || held_unit(&n.unit).is_none_or(|u| !present.contains(&u))
+                || (n.observed.starts_with("Active") && held_unit(&n.unit).is_none_or(|u| !present.contains(&u)))
         })
         .collect()
 }
@@ -803,18 +806,36 @@ mod tests {
         failed.observed = "Failed: exit code 1".into();
         let mut changing = hold("tunnel", false);
         changing.health = UnitStatus::Transitioning;
-        // `ghost` is an unmanaged network tool: a hold, but no box for the tool.
+        let mut unhealthy = hold("lamp", false);
+        unhealthy.health = UnitStatus::Degraded(vec![]);
+        // `ghost` is an unmanaged network tool: a hold, but no box for the tool;
+        // `idle-ghost` is one whose hold is not standing.
         let r = report(
-            vec![node("sshd"), node("tunnel"), node("web"), failed, changing, hold("ghost", true), hold("web", false)],
+            vec![
+                node("sshd"),
+                node("tunnel"),
+                node("web"),
+                failed,
+                changing,
+                unhealthy,
+                hold("ghost", true),
+                hold("idle-ghost", false),
+                hold("web", false),
+            ],
             vec![],
         );
         let shown: BTreeSet<String> = visible(&r, false).iter().map(|n| n.unit.name.clone()).collect();
         assert!(shown.contains("planarian-hold@sshd"), "a failed helper is shown: {shown:?}");
         assert!(shown.contains("planarian-hold@tunnel"), "a changing helper is shown: {shown:?}");
         assert!(shown.contains("planarian-hold@ghost"), "the only place a ghost's hold shows: {shown:?}");
+        assert!(shown.contains("planarian-hold@lamp"), "an unhealthy helper is shown: {shown:?}");
         assert!(!shown.contains("planarian-hold@web"), "an idle helper of a unit with a box stays hidden: {shown:?}");
+        assert!(!shown.contains("planarian-hold@idle-ghost"), "an idle ghost's helper stays hidden: {shown:?}");
+        // An active helper of a unit with a box is not shown: the box says "traffic held".
+        let held_r = report(vec![node("web"), hold("web", true)], vec![]);
+        assert!(visible(&held_r, false).iter().all(|n| !is_internal(&n.unit)));
         // They count as needing a look, and the summary says what is still hidden.
-        assert!(summary(&r, false).contains("1 internal hidden"), "{}", summary(&r, false));
+        assert!(summary(&r, false).contains("2 internal hidden"), "{}", summary(&r, false));
         let (words, tone) = state(visible(&r, false).iter().find(|n| n.unit.name.ends_with("@ghost")).unwrap(), false);
         assert_eq!((words.as_str(), tone), ("holding traffic", Tone::Bad));
     }
@@ -917,6 +938,8 @@ mod tests {
         assert_eq!(state_words(&h), ("not holding", Tone::Quiet));
         h.health = S::Failed(planarian_schema::Reason::ExitCode(1));
         assert_eq!(state_words(&h), ("hold failed", Tone::Bad));
+        h.health = S::Degraded(vec![]);
+        assert_eq!(state_words(&h), ("hold unhealthy", Tone::Attention));
         h.health = S::Transitioning;
         assert_eq!(state_words(&h), ("hold changing", Tone::Attention));
     }
@@ -927,7 +950,9 @@ mod tests {
     #[test]
     fn a_boxs_state_words_always_fit_whole() {
         let mut all: Vec<String> = every_status().iter().map(|e| e.3.to_string()).collect();
-        all.extend(["holding traffic", "not holding", "hold failed", "hold changing"].map(String::from));
+        all.extend(
+            ["holding traffic", "not holding", "hold failed", "hold unhealthy", "hold changing"].map(String::from),
+        );
         for w in all {
             assert_eq!(
                 fit_text(&w, STATE_WIDTH, SMALL_SIZE),
