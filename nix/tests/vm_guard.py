@@ -39,3 +39,21 @@ def bounded(fn, limit_s, what="a call to the guest"):
     if "error" in box:
         raise box["error"]
     return box["value"]
+
+
+def guest_call(call, limit_s, what, report, silent=print):
+    """`bounded`, plus what a test does with a failure.
+
+    A guest that answers with an error is reported (`report`, which may read
+    the guest again: it still answers). A guest that is silent is not: its
+    shell is not trusted, and another read would hang too, so only `silent`
+    (no guest read) is told, and GuestSilent is raised either way.
+    """
+    try:
+        return bounded(call, limit_s, what)
+    except GuestSilent as e:
+        silent(f"guest check: {e}")
+        raise
+    except Exception as e:
+        report(f"{what}: {e}")
+        raise

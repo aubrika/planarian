@@ -1,5 +1,5 @@
 import signal, socket, threading, time
-from vm_guard import GuestSilent, bounded
+from vm_guard import GuestSilent, bounded, guest_call
 
 # A broken guard would hang the test: fail instead after 30 s.
 signal.alarm(30)
@@ -52,6 +52,30 @@ b.close()
 
 # A call just inside the bound is not cut off.
 assert bounded(lambda: (time.sleep(0.1), "late")[1], 2) == "late"
+
+# guest_call: a normal call returns without a report.
+told = []
+assert guest_call(lambda: "up", 2, "systemctl", told.append, told.append) == "up" and not told
+
+# An error the guest answered is reported (the report may read the guest) and raised.
+try:
+    guest_call(lambda: (_ for _ in ()).throw(RuntimeError("exit status 1")), 2, "false", told.append, told.append)
+    raise SystemExit("an error was swallowed")
+except RuntimeError:
+    pass
+assert told == ["false: exit status 1"], told
+
+# A silent guest is bounded on the host and is NOT reported through `report`
+# (that would read the guest again, and hang): only `silent` hears of it.
+told, quiet = [], []
+t0 = time.monotonic()
+try:
+    guest_call(never.wait, 0.3, "ps", told.append, quiet.append)
+    raise SystemExit("a silent guest was not bounded")
+except GuestSilent:
+    pass
+assert 0.25 <= time.monotonic() - t0 < 0.55
+assert not told and len(quiet) == 1 and "ps did not answer within 0.3 s" in quiet[0], (told, quiet)
 
 # The abandoned call does not stop the interpreter from exiting (daemon thread).
 print("vm_guard tests passed")
