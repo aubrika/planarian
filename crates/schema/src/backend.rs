@@ -84,20 +84,53 @@ impl Ending {
     }
 }
 
+/// What `observe_many` read of the unit's restart count (`NRestarts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restarts {
+    /// This answer did not ask (one unit at a time, a user manager's unit, a
+    /// batch that failed as a whole): `auto_restarts` must be asked for it.
+    NotAsked,
+    /// Asked, and the answer could not be read: what `auto_restarts` gives
+    /// as `None`, never guessed and not asked again.
+    Unreadable,
+    Count(u32),
+}
+
+impl Restarts {
+    /// The count as `auto_restarts` gives it, if this answer asked.
+    pub fn asked(self) -> Option<Option<u32>> {
+        match self {
+            Restarts::NotAsked => None,
+            Restarts::Unreadable => Some(None),
+            Restarts::Count(n) => Some(Some(n)),
+        }
+    }
+}
+
+/// One unit's answer in `observe_many`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnitAnswer {
+    pub observed: Result<Observed, Outcome>,
+    /// How it last ended, only for a unit that is not running (`ended_by`).
+    pub ended: Option<Ending>,
+    pub restarts: Restarts,
+}
+
 pub trait UnitBackend {
     fn observe(&self, id: &UnitId) -> Result<Observed, Outcome>;
     /// `observe` for many units, with how a unit that is not running last
-    /// ended (`ended_by`), in `ids`' order: one command where the backend can
-    /// (the default asks one unit at a time). A unit whose answer could not
-    /// be read is an `Err`, never `Absent`.
-    fn observe_many(&self, ids: &[UnitId]) -> Vec<(Result<Observed, Outcome>, Option<Ending>)> {
+    /// ended (`ended_by`) and, where the same command can read it, its
+    /// restart count, in `ids`' order: one command where the backend can
+    /// (the default asks one unit at a time, and no restart count). A unit
+    /// whose answer could not be read is an `Err`, never `Absent`.
+    fn observe_many(&self, ids: &[UnitId]) -> Vec<UnitAnswer> {
         ids.iter()
             .map(|u| {
-                let o = self.observe(u);
-                let ended = matches!(o, Ok(Observed::Absent | Observed::Bound | Observed::Detected))
+                let observed = self.observe(u);
+                let ended = matches!(observed, Ok(Observed::Absent | Observed::Bound | Observed::Detected))
                     .then(|| self.ended_by(u))
                     .flatten();
-                (o, ended)
+                UnitAnswer { observed, ended, restarts: Restarts::NotAsked }
             })
             .collect()
     }

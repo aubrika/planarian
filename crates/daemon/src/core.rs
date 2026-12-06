@@ -1148,7 +1148,7 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             return;
         }
         let results = self.b.units().observe_many(units);
-        for (u, (observed, ended)) in units.iter().zip(results) {
+        for (u, planarian_schema::UnitAnswer { observed, ended, .. }) in units.iter().zip(results) {
             let held = s.holds.contains(u);
             let observed = match observed {
                 Ok(raw) => {
@@ -1972,10 +1972,12 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
         let host_held = self.b.units().held();
         let mut tried_hold = false;
         let in_switch = self.in_switch_window(now);
-        // Restart counts of the Security services, asked in one command and
-        // not for hold units: a `systemctl` process each, every tick, for
-        // every network tool instance there is, broke the idle budget (SPEC
-        // §21, D27).
+        // Restart counts of the Security services, not for hold units: a
+        // `systemctl` process each, every tick, for every network tool
+        // instance there is, broke the idle budget (SPEC §21, D27). This
+        // observation's batched command read them (`Assembler::restarts_of`,
+        // this observation's only); the ones it did not read are asked in
+        // one command.
         let counted: Vec<UnitId> = defs
             .iter()
             .filter(|(u, d)| {
@@ -1985,12 +1987,20 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             })
             .map(|(u, _)| u.clone())
             .collect();
-        let counts: BTreeMap<UnitId, Option<u32>> = if counted.is_empty() {
-            BTreeMap::new()
-        } else {
-            let asked = self.b.units().auto_restarts_many(&counted);
-            counted.into_iter().zip(asked).collect()
-        };
+        let mut counts: BTreeMap<UnitId, Option<u32>> = BTreeMap::new();
+        let mut ask: Vec<UnitId> = vec![];
+        for u in counted {
+            match self.asm.restarts_of(&u).asked() {
+                Some(n) => {
+                    counts.insert(u, n);
+                }
+                None => ask.push(u),
+            }
+        }
+        if !ask.is_empty() {
+            let asked = self.b.units().auto_restarts_many(&ask);
+            counts.extend(ask.into_iter().zip(asked));
+        }
         for (u, def) in defs {
             let st = s.status(u, defs);
             // A Security unit killed by a termination signal that systemd

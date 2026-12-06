@@ -4758,7 +4758,10 @@ mod unmanaged_tools {
     /// hold unit in the tick's defs, a Security Service the residue rule asked
     /// systemd's restart count of, a `systemctl` process each, every tick. The
     /// processes a tick spawns for restart counts do not grow with the number
-    /// of unmanaged tools (one command a tick), and none asks about a hold unit.
+    /// of unmanaged tools, and none asks about a hold unit. Since D27's fold
+    /// the counts ride in the batched observe: an idle tick runs no command
+    /// for them at all (the fallback, when the batch fails, is
+    /// `a_failed_batch_reads_no_restart_count_and_it_is_asked_on_its_own`).
     #[test]
     fn restart_counts_are_not_asked_of_hold_units() {
         use planarian_fake::UnitSim;
@@ -4816,12 +4819,12 @@ mod unmanaged_tools {
                 )
             };
             drop(r);
-            // One command a tick, however many units it asks about.
-            assert_eq!(commands, 10, "{instances} instances: commands for restart counts");
+            // None: the batched observe read them (D27).
+            assert_eq!(commands, 0, "{instances} instances: commands for restart counts");
             (asked, observes, many)
         };
         let (base, _, _) = asked(0);
-        assert!(base.len() >= 3, "several Security services are asked: {base:?}");
+        assert!(base.is_empty(), "restart counts asked apart from the batched observe: {base:?}");
         // What a tick spawns per unmanaged instance is capped by the
         // rotation: past 8 instances, per-unit observes and `observe_many`
         // commands are flat (at most two commands a tick here), whatever the
@@ -4878,6 +4881,51 @@ mod unmanaged_tools {
         r.ticks(2);
         assert_eq!(alarm(&r), 1, "{:?}", r.core.notices);
         assert_eq!(r.core.prev_auto_restarts.get(&sshd), Some(&4));
+    }
+
+    /// D27: the Security services' restart counts are read in the batched
+    /// observe, and only that tick's: when the batch fails as a whole (the
+    /// one-at-a-time fallback reads no count), they are asked in one command
+    /// of their own, never taken from the last tick's batch, and never of a
+    /// hold unit. A rise systemd made in between is still the alarm.
+    #[test]
+    fn a_failed_batch_reads_no_restart_count_and_it_is_asked_on_its_own() {
+        let sshd = UnitId::service("sshd");
+        let alarm = |r: &Rig| {
+            r.core.notices.iter().filter(|n| n.contains("ended outside Planarian") && n.contains("sshd")).count()
+        };
+        let reset = |r: &Rig| {
+            let mut w = r.fake.w();
+            w.auto_restarts_commands = 0;
+            w.auto_restarts_asked.clear();
+        };
+        let mut r = Rig::new();
+        r.fake.w().units.get_mut(&sshd).unwrap().auto_restarts = 3;
+        r.ticks(2);
+        reset(&r);
+        r.ticks(3);
+        assert_eq!(r.fake.w().auto_restarts_commands, 0, "the batch read the counts: no command of their own");
+        assert_eq!(r.core.prev_auto_restarts.get(&sshd), Some(&3));
+        // The batch fails as a whole from now on, and systemd restarted sshd.
+        r.fake.w().batch_poison.insert(UnitId::service("gym-web"));
+        r.fake.w().units.get_mut(&sshd).unwrap().auto_restarts = 4;
+        reset(&r);
+        r.ticks(1);
+        let (commands, asked) = {
+            let w = r.fake.w();
+            (w.auto_restarts_commands, w.auto_restarts_asked.clone())
+        };
+        assert_eq!(commands, 1, "asked in one command of their own");
+        assert!(asked.contains_key(&sshd), "{asked:?}");
+        assert!(asked.keys().all(|u| crate::hold::held_by(u).is_none()), "asked of a hold unit: {asked:?}");
+        assert_eq!(r.core.prev_auto_restarts.get(&sshd), Some(&4), "the last batch's count was used");
+        assert_eq!(alarm(&r), 1, "{:?}", r.core.notices);
+        // The batch reads again: no command of their own.
+        r.fake.w().batch_poison.clear();
+        reset(&r);
+        r.ticks(2);
+        assert_eq!(r.fake.w().auto_restarts_commands, 0);
+        assert_eq!(alarm(&r), 1, "{:?}", r.core.notices);
     }
 
     /// A protecting unmanaged tool that stops is held and alarmed once, in the

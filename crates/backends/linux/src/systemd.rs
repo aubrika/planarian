@@ -8,7 +8,8 @@
 use crate::admitted;
 use crate::cmd::run;
 use planarian_schema::{
-    Ending, JobId, Millis, Observed, OpId, Outcome, Reason, Scope, Timestamp, UnitBackend, UnitId, UnitKind,
+    Ending, JobId, Millis, Observed, OpId, Outcome, Reason, Restarts, Scope, Timestamp, UnitAnswer, UnitBackend,
+    UnitId, UnitKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -105,11 +106,12 @@ pub fn parse_show_many(text: &str, names: &[String]) -> Vec<Result<BTreeMap<Stri
 /// The arguments of the one `systemctl show` that `observe_many` runs. The
 /// names follow `--`, so a name that begins with `-` is read as a unit and
 /// never as an option (`planariad --observe-units` takes names from its
-/// command line).
+/// command line). `NRestarts` is read in the same command, so residue asks
+/// no second one for the Security services' restart counts (D27).
 pub fn observe_many_args(names: &[String]) -> Vec<String> {
     let mut args = vec![
         "show".to_string(),
-        "--property=Id,Names,LoadState,ActiveState,SubState,ExecMainStatus,Result,ExecMainCode".to_string(),
+        "--property=Id,Names,LoadState,ActiveState,SubState,ExecMainStatus,Result,ExecMainCode,NRestarts".to_string(),
         "--".to_string(),
     ];
     args.extend(names.iter().cloned());
@@ -149,28 +151,39 @@ pub fn auto_restarts_from(names: &[String], ok: bool, stdout: &str) -> Vec<Optio
 }
 
 /// `observe_many` from the command's result: a failed command or a timeout
-/// is an error for every unit; otherwise each as `observe` and `ended_by`
-/// would give it (how it ended only for a unit that is not running).
-pub fn observe_many_from(
-    names: &[String],
-    ok: bool,
-    stdout: &str,
-    tail: &str,
-    now: Timestamp,
-) -> Vec<(Result<Observed, Outcome>, Option<Ending>)> {
+/// is an error for every unit, and no restart count was read (`NotAsked`:
+/// it is asked again on its own); otherwise each as `observe` and
+/// `ended_by` would give it (how it ended only for a unit that is not
+/// running), with its restart count as `auto_restarts_from` reads it: a
+/// name no single block answers for, or a count that is not a number, is
+/// `Unreadable`, never guessed.
+pub fn observe_many_from(names: &[String], ok: bool, stdout: &str, tail: &str, now: Timestamp) -> Vec<UnitAnswer> {
     if !ok {
-        return names.iter().map(|_| (Err(Outcome::Failed(tail.to_string())), None)).collect();
+        return names
+            .iter()
+            .map(|_| UnitAnswer {
+                observed: Err(Outcome::Failed(tail.to_string())),
+                ended: None,
+                restarts: Restarts::NotAsked,
+            })
+            .collect();
     }
     parse_show_many(stdout, names)
         .into_iter()
         .map(|r| match r {
-            Err(why) => (Err(Outcome::Unknown(why)), None),
+            Err(why) => {
+                UnitAnswer { observed: Err(Outcome::Unknown(why)), ended: None, restarts: Restarts::Unreadable }
+            }
             Ok(props) => {
                 let observed = observed_from(&props, now);
                 let ended = matches!(observed, Observed::Absent | Observed::Bound | Observed::Detected)
                     .then(|| ending_from(&props))
                     .flatten();
-                (Ok(observed), ended)
+                let restarts = match props.get("NRestarts").and_then(|c| c.trim().parse().ok()) {
+                    Some(n) => Restarts::Count(n),
+                    None => Restarts::Unreadable,
+                };
+                UnitAnswer { observed: Ok(observed), ended, restarts }
             }
         })
         .collect()
@@ -280,17 +293,18 @@ impl UnitBackend for Systemd {
         Ok(observed_from(&parse_show(&o.stdout), now()))
     }
 
-    fn observe_many(&self, ids: &[UnitId]) -> Vec<(Result<Observed, Outcome>, Option<Ending>)> {
-        // One command for system units; a user manager's units one at a time.
+    fn observe_many(&self, ids: &[UnitId]) -> Vec<UnitAnswer> {
+        // One command for system units; a user manager's units one at a time
+        // (no restart count: `auto_restarts` is asked for those).
         if ids.is_empty() || ids.iter().any(|u| u.scope != Scope::System) {
             return ids
                 .iter()
                 .map(|u| {
-                    let o = self.observe(u);
-                    let ended = matches!(o, Ok(Observed::Absent | Observed::Bound | Observed::Detected))
+                    let observed = self.observe(u);
+                    let ended = matches!(observed, Ok(Observed::Absent | Observed::Bound | Observed::Detected))
                         .then(|| self.ended_by(u))
                         .flatten();
-                    (o, ended)
+                    UnitAnswer { observed, ended, restarts: Restarts::NotAsked }
                 })
                 .collect();
         }
@@ -716,9 +730,21 @@ ExecMainStatus=0
     fn a_multi_unit_show_is_matched_by_id_in_any_order() {
         let n = names(&["modprobe@dm_mod.service", "sshd.service", "wg-quick-wg0.service"]);
         let got = observe_many_from(&n, true, SHOW_MANY, "", Timestamp(0));
-        assert_eq!(got[0], (Ok(Observed::Bound), Some(Ending::Exited(0))), "a finished oneshot");
-        assert_eq!(got[1], (Ok(Observed::Active), None), "running: how it ended is not asked");
-        assert_eq!(got[2], (Ok(Observed::Bound), Some(Ending::Signal(15))), "stopped by SIGTERM");
+        assert_eq!(
+            (got[0].observed.clone(), got[0].ended),
+            (Ok(Observed::Bound), Some(Ending::Exited(0))),
+            "a finished oneshot"
+        );
+        assert_eq!(
+            (got[1].observed.clone(), got[1].ended),
+            (Ok(Observed::Active), None),
+            "running: how it ended is not asked"
+        );
+        assert_eq!(
+            (got[2].observed.clone(), got[2].ended),
+            (Ok(Observed::Bound), Some(Ending::Signal(15))),
+            "stopped by SIGTERM"
+        );
     }
 
     /// Rule 21: what cannot be matched is an error for that unit, never Absent.
@@ -726,26 +752,31 @@ ExecMainStatus=0
     fn a_missing_duplicate_or_unreadable_block_is_an_error_for_that_unit() {
         let n = names(&["sshd.service", "absent.service"]);
         let got = observe_many_from(&n, true, SHOW_MANY, "", Timestamp(0));
-        assert!(matches!(got[0].0, Ok(Observed::Active)));
-        assert!(matches!(&got[1].0, Err(Outcome::Unknown(w)) if w.contains("absent.service")), "{:?}", got[1]);
+        assert!(matches!(got[0].observed, Ok(Observed::Active)));
+        assert!(matches!(&got[1].observed, Err(Outcome::Unknown(w)) if w.contains("absent.service")), "{:?}", got[1]);
         let dup = format!("{SHOW_MANY}\nId=sshd.service\nLoadState=loaded\nActiveState=failed\n");
         let got = observe_many_from(&names(&["sshd.service", "wg-quick-wg0.service"]), true, &dup, "", Timestamp(0));
-        assert!(matches!(&got[0].0, Err(Outcome::Unknown(w)) if w.contains("more than one")), "{:?}", got[0]);
-        assert!(got[1].0.is_ok(), "the others are unaffected");
+        assert!(matches!(&got[0].observed, Err(Outcome::Unknown(w)) if w.contains("more than one")), "{:?}", got[0]);
+        assert!(got[1].observed.is_ok(), "the others are unaffected");
         let junk = format!("{SHOW_MANY}\nLoadState=loaded\nActiveState=active\n");
         let got = observe_many_from(&names(&["sshd.service", "gone.service"]), true, &junk, "", Timestamp(0));
-        assert!(got[0].0.is_ok());
-        assert!(matches!(&got[1].0, Err(Outcome::Unknown(w)) if w.contains("no Id")), "{:?}", got[1]);
+        assert!(got[0].observed.is_ok());
+        assert!(matches!(&got[1].observed, Err(Outcome::Unknown(w)) if w.contains("no Id")), "{:?}", got[1]);
     }
 
     #[test]
     fn a_failed_command_is_an_error_for_every_unit() {
         let n = names(&["sshd.service", "wg-quick-wg0.service"]);
         let got = observe_many_from(&n, false, "", "Failed to connect to bus", Timestamp(0));
-        assert!(got.iter().all(|(o, e)| matches!(o, Err(Outcome::Failed(_))) && e.is_none()), "{got:?}");
+        assert!(
+            got.iter().all(|a| matches!(a.observed, Err(Outcome::Failed(_)))
+                && a.ended.is_none()
+                && a.restarts == Restarts::NotAsked),
+            "{got:?}"
+        );
         // The same output with an empty stdout and ok is not a pass.
         let got = observe_many_from(&n, true, "", "", Timestamp(0));
-        assert!(got.iter().all(|(o, _)| o.is_err()), "{got:?}");
+        assert!(got.iter().all(|a| a.observed.is_err()), "{got:?}");
     }
 
     /// `planariad --observe-units` takes unit names from its command line:
@@ -839,21 +870,57 @@ ExecMainStatus=0
         let text = "Id=sshd.service\nNames=sshd.service ssh.service\nLoadState=loaded\nActiveState=active\nSubState=running\n\nId=ba.service\nNames=ba.service\nLoadState=loaded\nActiveState=failed\nExecMainStatus=3\n";
         let ns = names(&["ssh.service", "sshd.service", "ba.service", "a.service"]);
         let got = observe_many_from(&ns, true, text, "", Timestamp(0));
-        assert_eq!(got[0].0, Ok(Observed::Active), "an alias answers with its unit's state");
-        assert_eq!(got[1].0, Ok(Observed::Active));
-        assert!(matches!(got[2].0, Ok(Observed::Failed(_))));
-        assert!(matches!(&got[3].0, Err(Outcome::Unknown(w)) if w.contains("a.service")), "{:?}", got[3]);
+        assert_eq!(got[0].observed, Ok(Observed::Active), "an alias answers with its unit's state");
+        assert_eq!(got[1].observed, Ok(Observed::Active));
+        assert!(matches!(got[2].observed, Ok(Observed::Failed(_))));
+        assert!(matches!(&got[3].observed, Err(Outcome::Unknown(w)) if w.contains("a.service")), "{:?}", got[3]);
         // Twice: the same block twice is one unit.
         let one =
             "Id=sshd.service\nNames=sshd.service ssh.service\nLoadState=loaded\nActiveState=active\nSubState=running\n";
         let twice = format!("{one}\n{one}");
         let got = observe_many_from(&names(&["ssh.service", "sshd.service"]), true, &twice, "", Timestamp(0));
-        assert!(got.iter().all(|(o, _)| *o == Ok(Observed::Active)), "{got:?}");
+        assert!(got.iter().all(|a| a.observed == Ok(Observed::Active)), "{got:?}");
         // Two different blocks claiming one name are not guessed between.
         let clash = "Id=a.service\nNames=a.service b.service\nLoadState=loaded\nActiveState=active\n\nId=b.service\nNames=b.service\nLoadState=loaded\nActiveState=failed\n";
         let got = observe_many_from(&names(&["a.service", "b.service"]), true, clash, "", Timestamp(0));
-        assert_eq!(got[0].0, Ok(Observed::Active));
-        assert!(matches!(&got[1].0, Err(Outcome::Unknown(w)) if w.contains("more than one")), "{:?}", got[1]);
+        assert_eq!(got[0].observed, Ok(Observed::Active));
+        assert!(matches!(&got[1].observed, Err(Outcome::Unknown(w)) if w.contains("more than one")), "{:?}", got[1]);
+    }
+
+    /// The restart count rides in `observe_many`'s one command (D27: residue
+    /// ran a second `systemctl show` for the Security services every tick).
+    /// It is read as `auto_restarts_from` reads it: by `Id` or an alias, and
+    /// a missing or non-numeric count, or a name no single block answers
+    /// for, is `Unreadable`, never guessed; a failed command read nothing
+    /// (`NotAsked`, so it is asked again on its own).
+    #[test]
+    fn observe_many_reads_the_restart_count_in_the_same_command() {
+        assert!(
+            observe_many_args(&names(&["a.service"]))[1].split(['=', ',']).any(|p| p == "NRestarts"),
+            "NRestarts is in the batch's property list"
+        );
+        let text = "Id=sshd.service\nNames=sshd.service ssh.service\nLoadState=loaded\nActiveState=active\nSubState=running\nNRestarts=3\n\nId=b.service\nNames=b.service\nLoadState=loaded\nActiveState=active\nNRestarts=\n\nId=c.service\nNames=c.service\nLoadState=loaded\nActiveState=active\nNRestarts=x\n\nId=d.service\nNames=d.service\nLoadState=loaded\nActiveState=active\n";
+        let ns = names(&["ssh.service", "sshd.service", "b.service", "c.service", "d.service", "e.service"]);
+        let got: Vec<Restarts> =
+            observe_many_from(&ns, true, text, "", Timestamp(0)).into_iter().map(|a| a.restarts).collect();
+        assert_eq!(
+            got,
+            vec![
+                Restarts::Count(3),
+                Restarts::Count(3),
+                Restarts::Unreadable,
+                Restarts::Unreadable,
+                Restarts::Unreadable,
+                Restarts::Unreadable
+            ]
+        );
+        // The same answers as the separate command gives for each unit alone.
+        for (n, r) in ns.iter().zip(&got) {
+            let alone = auto_restarts_from(std::slice::from_ref(n), true, text);
+            assert_eq!(Some(alone[0]), r.asked(), "{n}");
+        }
+        let failed = observe_many_from(&ns, false, "", "Failed to connect to bus", Timestamp(0));
+        assert!(failed.iter().all(|a| a.restarts == Restarts::NotAsked), "{failed:?}");
     }
 
     /// A crashed unit waiting out its `RestartSec` is `ActiveState=activating`
@@ -894,15 +961,15 @@ ExecMainStatus=0
         ));
         let text = "Id=vpn.service\nNames=vpn.service\nLoadState=loaded\nActiveState=activating\nSubState=auto-restart\nExecMainStatus=1\n\nId=web.service\nNames=web.service\nLoadState=loaded\nActiveState=activating\nSubState=start\n";
         let got = observe_many_from(&names(&["vpn.service", "web.service"]), true, text, "", Timestamp(0));
-        assert_eq!(got[0].0, Ok(Observed::Failed(Reason::ExitCode(1))));
-        assert!(matches!(got[1].0, Ok(Observed::Transitioning { .. })));
+        assert_eq!(got[0].observed, Ok(Observed::Failed(Reason::ExitCode(1))));
+        assert!(matches!(got[1].observed, Ok(Observed::Transitioning { .. })));
     }
 
     #[test]
     fn a_not_found_unit_is_absent_only_because_systemd_said_so() {
         let text = "Id=ghost.service\nLoadState=not-found\nActiveState=inactive\nSubState=dead\n";
         let got = observe_many_from(&names(&["ghost.service"]), true, text, "", Timestamp(0));
-        assert_eq!(got[0], (Ok(Observed::Absent), None));
+        assert_eq!((got[0].observed.clone(), got[0].ended), (Ok(Observed::Absent), None));
     }
 
     #[test]

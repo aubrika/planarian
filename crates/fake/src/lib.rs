@@ -933,30 +933,44 @@ impl UnitBackend for Fake {
         Ok(seen)
     }
 
-    fn observe_many(&self, ids: &[UnitId]) -> Vec<(Result<Observed, Outcome>, Option<Ending>)> {
-        // One command for all of them.
+    fn observe_many(&self, ids: &[UnitId]) -> Vec<UnitAnswer> {
+        // One command for all of them, restart counts included (as the real
+        // backend's one `systemctl show` reads `NRestarts`); a batch that
+        // fails as a whole read none of them.
         let mut w = self.w();
         w.observe_many_calls += 1;
         w.now = Timestamp(w.now.0 + w.command_cost.0);
         if ids.iter().any(|id| w.batch_poison.contains(id)) {
             return ids
                 .iter()
-                .map(|_| (Err(Outcome::Failed("systemctl show failed as a whole (scripted)".into())), None))
+                .map(|_| UnitAnswer {
+                    observed: Err(Outcome::Failed("systemctl show failed as a whole (scripted)".into())),
+                    ended: None,
+                    restarts: Restarts::NotAsked,
+                })
                 .collect();
         }
         ids.iter()
             .map(|id| {
                 *w.observe_counts.entry(id.clone()).or_default() += 1;
                 if w.observe_fails.contains(id) {
-                    return (Err(Outcome::Unknown("cannot observe it (scripted)".into())), None);
+                    return UnitAnswer {
+                        observed: Err(Outcome::Unknown("cannot observe it (scripted)".into())),
+                        ended: None,
+                        restarts: Restarts::Unreadable,
+                    };
                 }
                 let sim = w.units.get(&World::key(id));
                 let observed = sim.map(|s| s.observed.clone()).unwrap_or(Observed::Absent);
                 let ended = matches!(observed, Observed::Absent | Observed::Bound | Observed::Detected)
                     .then(|| sim.and_then(|s| s.ended))
                     .flatten();
+                let restarts = match sim.map(|s| s.auto_restarts) {
+                    Some(n) if !w.auto_restarts_fails.contains(id) => Restarts::Count(n),
+                    _ => Restarts::Unreadable,
+                };
                 w.after_observe(id);
-                (Ok(observed), ended)
+                UnitAnswer { observed: Ok(observed), ended, restarts }
             })
             .collect()
     }

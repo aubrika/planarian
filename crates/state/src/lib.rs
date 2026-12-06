@@ -15,7 +15,7 @@
 use planarian_schema::{
     Backends, Cadence, Clock, Condition, Disruption, DriverRef, Evidence, GenerationBackend, GenerationId, Hash,
     InventoryBackend, Millis, Observed, Override, PowerSource, ProbeBackend, ProbeCost, ProbeDef, ProbeId, ProbeKind,
-    ProbeOrigin, ProbeResult, ProbeRole, Reason, Scope, SessionBackend, SessionInfo, SystemState, Timestamp,
+    ProbeOrigin, ProbeResult, ProbeRole, Reason, Restarts, Scope, SessionBackend, SessionInfo, SystemState, Timestamp,
     UnitBackend, UnitDef, UnitDefs, UnitId, UnitKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -89,6 +89,11 @@ pub struct Assembler {
     /// The last tick over budget, if the daemon has not reported it yet:
     /// how long it took and the probes that ran in it (P9).
     pub slow_tick: Option<(Millis, Vec<String>)>,
+    /// The restart counts (`NRestarts`) the last `observe`'s batched command
+    /// read, by unit: emptied at the start of every `observe`, so a count is
+    /// only ever this observation's (a unit whose batch failed this time has
+    /// none, and is asked on its own, never given the last one's).
+    restarts: BTreeMap<UnitId, Restarts>,
 }
 
 impl Assembler {
@@ -287,7 +292,8 @@ impl Assembler {
     /// What systemd says of these units: one command for the system units
     /// (`observe_many`), the others (a user manager's) one at a time. A unit
     /// whose answer could not be read is `Unknown`, never guessed.
-    fn observe_in_systemd<B: Backends>(&self, b: &B, ids: &[UnitId]) -> BTreeMap<UnitId, Observed> {
+    fn observe_in_systemd<B: Backends>(&mut self, b: &B, ids: &[UnitId]) -> BTreeMap<UnitId, Observed> {
+        self.restarts.clear();
         let mut out = BTreeMap::new();
         let (system, other): (Vec<&UnitId>, Vec<&UnitId>) = ids.iter().partition(|u| u.scope == Scope::System);
         let since = b.clock().now();
@@ -299,18 +305,20 @@ impl Assembler {
             // name the output does not account for is `Unknown` for that name
             // alone): one bad unit or a timeout must not blind the whole
             // manifest, so each is asked alone, within `BATCH_FALLBACK_BUDGET`.
-            let batch_failed =
-                ids.len() > 1 && answers.iter().all(|(r, _)| matches!(r, Err(planarian_schema::Outcome::Failed(_))));
+            let batch_failed = ids.len() > 1
+                && answers.iter().all(|a| matches!(a.observed, Err(planarian_schema::Outcome::Failed(_))));
             if batch_failed {
+                // (The one-at-a-time answers read no restart count.)
                 let started = b.clock().now();
-                for (id, (first, _)) in ids.iter().zip(answers) {
+                for (id, first) in ids.iter().zip(answers) {
                     let spent = b.clock().now().0.saturating_sub(started.0);
-                    let r = if spent < BATCH_FALLBACK_BUDGET.0 { b.units().observe(id) } else { first };
+                    let r = if spent < BATCH_FALLBACK_BUDGET.0 { b.units().observe(id) } else { first.observed };
                     out.insert(id.clone(), r.unwrap_or_else(unknown));
                 }
             } else {
-                for (id, (r, _)) in ids.iter().zip(answers) {
-                    out.insert(id.clone(), r.unwrap_or_else(unknown));
+                for (id, a) in ids.iter().zip(answers) {
+                    self.restarts.insert(id.clone(), a.restarts);
+                    out.insert(id.clone(), a.observed.unwrap_or_else(unknown));
                 }
             }
         }
@@ -318,6 +326,12 @@ impl Assembler {
             out.insert(id.clone(), b.units().observe(id).unwrap_or_else(unknown));
         }
         out
+    }
+
+    /// What the last `observe` read of `id`'s restart count; `NotAsked` if it
+    /// read none (see `restarts`).
+    pub fn restarts_of(&self, id: &UnitId) -> Restarts {
+        self.restarts.get(id).copied().unwrap_or(Restarts::NotAsked)
     }
 
     /// The logind session a session-bound unit instance belongs to.
