@@ -518,6 +518,12 @@ pkgs.testers.runNixOSTest {
                 at = connected_at(out)
                 assert at >= lifted_at, (
                     f"delay {delay}: {what} connected at {at / 1e6} s, before the hold lifted at {lifted_at / 1e6} s")
+                # Lifted, then held again while the check ran (a new
+                # activation): the connection must also predate that hold.
+                if machine.execute(f"systemctl is-active {hold_unit}")[0] == 0:
+                    again_at = mono(hold_unit, "ActiveEnterTimestampMonotonic")
+                    assert at < again_at, (
+                        f"delay {delay}: {what} connected at {at / 1e6} s, during the hold applied again at {again_at / 1e6} s")
             # CLOCK_MONOTONIC in microseconds, from the kernel's own report.
             now_us = "awk '/^now at/ {printf \"%d\", $3 / 1000; exit}' /proc/timer_list"
             assert machine.succeed(now_us).strip().isdigit(), "no CLOCK_MONOTONIC reading from /proc/timer_list"
