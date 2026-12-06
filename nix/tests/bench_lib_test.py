@@ -103,4 +103,25 @@ split = b.cpu_split(300_000, 6, 100, 60)
 assert abs(split["cgroup_percent"] - 0.5) < 1e-12 and abs(split["self_percent"] - 0.1) < 1e-12, split
 assert abs(split["children_percent"] - 0.4) < 1e-12 and split["tick_resolution_percent"] == 100 / 100 / 60, split
 assert b.cpu_split(10_000, 6, 100, 60)["children_percent"] == 0.0
+
+
+# The first round's failure says what happened. Runs cut off at the limit are
+# "too slow for the limit" (with the frames each reached and the CPU); runs
+# that finished with too few frame times say that; any run with a p99 is fine.
+cut = {"frames": 33913, "p99_ms": None, "complete": False}
+ok = {"frames": 35000, "p99_ms": 34.0, "complete": True}
+few = {"frames": 50, "p99_ms": None, "complete": True}
+assert b.first_round_error([cut, cut, ok], 1500, "X") is None
+msg = b.first_round_error([cut, dict(cut, frames=32203), cut], 1500, "Intel Xeon 8573C")
+assert msg == ("the first round recorded no frame times: 3 of 3 runs were cut off by the 1500 s limit before "
+               "the demo finished (frames reached: [33913, 32203, 33913]): the runner is too slow for the limit; "
+               "runner CPU Intel Xeon 8573C"), msg
+assert "1 of 3 runs were cut off" in b.first_round_error([few, cut, few], 900, "X")
+msg = b.first_round_error([few, few, few], 1500, "X")
+assert "too few frame times" in msg and "cut off" not in msg, msg
+
+# The CPU model: the first "model name" of /proc/cpuinfo; "unknown" without one.
+assert b.cpu_model("processor\t: 0\nmodel name\t: Intel(R) Xeon(R) Platinum 8573C\nprocessor\t: 1\nmodel name\t: other\n") \
+    == "Intel(R) Xeon(R) Platinum 8573C"
+assert b.cpu_model("processor : 0\nvendor_id : x\n") == "unknown" and b.cpu_model("") == "unknown"
 print("bench_lib: ok")
