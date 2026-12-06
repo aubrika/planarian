@@ -72,33 +72,44 @@ let
     spec = importlib.util.spec_from_file_location("bench_lib", "${./bench_lib.py}")
     lib = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(lib)
+    # The host-side bound on calls to a silent guest (nix/tests/vm_guard.py,
+    # checked offline by the flake check `vm-guard`): the driver's `timeout=`
+    # runs in the guest, and the host then reads the shell with no bound.
+    vspec = importlib.util.spec_from_file_location("vm_guard", "${./vm_guard.py}")
+    assert vspec is not None and vspec.loader is not None  # the driver type-checks this script
+    vm_guard = importlib.util.module_from_spec(vspec)
+    vspec.loader.exec_module(vm_guard)
     TEST_START = time.monotonic()
 
-    machine.wait_for_unit("planarian-ready.target")
-    machine.wait_for_unit("bench-svc.service")
-    machine.succeed("mkdir -p /tmp/bench", timeout=120)
+    # wait_for_unit retries for 900 s, but only between calls: a guest that
+    # stops answering mid-call would hold it for the test's whole limit.
+    vm_guard.bounded(lambda: machine.wait_for_unit("planarian-ready.target"), 960, "planarian-ready.target")
+    vm_guard.bounded(lambda: machine.wait_for_unit("bench-svc.service"), 960, "bench-svc.service")
+    vm_guard.bounded(lambda: machine.succeed("mkdir -p /tmp/bench", timeout=120), 150, "mkdir /tmp/bench")
     report: dict = {}
 
     def dump(why):
-        # What the guest still shows, bounded itself (a wedged guest answers
-        # nothing, and this must not hang too).
+        # What the guest still shows, bounded itself on the host (a wedged
+        # guest answers nothing, and this must not hang too); the first
+        # silence ends it, since every further read would hang as well.
         print(f"guest check: {why}")
         for label, cmd in (("dmesg", "dmesg | tail -n 200"),
                            ("processes", "ps -eo pid,etime,stat,cmd | grep -E 'xonotic|Xvfb|mangohud|timeout' | grep -v grep")):
             try:
-                print(f"{label}:\n" + machine.execute(cmd, timeout=60)[1])
+                print(f"{label}:\n" + vm_guard.bounded(lambda: machine.execute(cmd, timeout=60)[1], 90, label))
+            except vm_guard.GuestSilent as e:
+                print(f"{label}: not readable ({e})")
+                break
             except Exception as e:
                 print(f"{label}: not readable ({e})")
 
     def guest(cmd, t=120):
-        # Every command to the guest is bounded: `succeed` has no timeout in
-        # this driver, and a hung probe (run 47214944287) held a runner for
-        # the test's whole limit. A hang fails in minutes, with the guest log.
-        try:
-            return machine.succeed(cmd, timeout=t)
-        except Exception as e:
-            dump(f"{cmd[:100]!r}: {e}")
-            raise
+        # Every command to the guest is bounded, on the host: `timeout=` runs
+        # in the guest, and a guest that stops answering never replies, so a
+        # hung probe (run 47214944287) held a runner for the test's whole
+        # limit. A hang fails 30 s after the command's own limit, with the
+        # guest log if the guest still answers (a silent one is not read again).
+        return vm_guard.guest_call(lambda: machine.succeed(cmd, timeout=t), t + 30, repr(cmd[:100]), dump)
 
     def units():
         # Planarian's own services, not the agents it launches.
@@ -254,7 +265,7 @@ let
 
   report = ''
     encoded = base64.b64encode(json.dumps(report).encode()).decode()
-    machine.succeed(f"echo {encoded} | base64 -d > /tmp/bench/report.json")
+    guest(f"echo {encoded} | base64 -d > /tmp/bench/report.json")
     machine.copy_from_machine("/tmp/bench/report.json", "")
   '';
 in
@@ -314,7 +325,7 @@ in
             guest("systemctl stop planariad planarian-recovery")
         else:
             guest("systemctl start planarian-recovery planariad")
-            machine.wait_for_unit("planarian-ready.target")  # bounded: 900 s
+            vm_guard.bounded(lambda: machine.wait_for_unit("planarian-ready.target"), 960, "planarian-ready.target")  # 900 s
             guest("systemctl unmask --runtime planarian-failed@absent.target")
 
     def run(cond, i, limit=900):
@@ -337,13 +348,10 @@ in
             f"timeout -k 30 -s INT {limit} xvfb-run -a -s '-screen 0 320x240x24' mangohud --dlsym {game} "
             f"-nosound -benchmark {demo.removesuffix('.dem')} +exec effects-low.cfg +vid_fullscreen 0 "
             f"+vid_width 320 +vid_height 240 2>&1 | tail -n 40")
-        try:
-            _, log = machine.execute(launch, timeout=limit + 180)
-        except Exception as e:
-            dump(f"the {cond} run {i}: {e}")
-            raise
+        _, log = vm_guard.guest_call(lambda: machine.execute(launch, timeout=limit + 180), limit + 210,
+                                     f"the {cond} run {i}", dump)
         if busy:
-            machine.execute("systemctl stop bench-crasher")
+            vm_guard.bounded(lambda: machine.execute("systemctl stop bench-crasher", timeout=60), 90, "stop bench-crasher")
         csv = guest(f"cat {out}/*.csv 2>/dev/null || true", 300)
         # R13: the p99 of the per-frame times, from MangoHud's log only, and
         # only of a run that finished (the game's completion line is in its
