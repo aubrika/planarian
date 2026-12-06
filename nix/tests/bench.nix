@@ -111,6 +111,13 @@ let
         # guest log if the guest still answers (a silent one is not read again).
         return vm_guard.guest_call(lambda: machine.succeed(cmd, timeout=t), t + 30, repr(cmd[:100]), dump)
 
+    # The runner's CPU model (the guest shows the host's), reported with every
+    # figure: GitHub hands out different CPU generations, and a slow runner
+    # (the idle job's calibration, the game demo's frame rate) can then be read
+    # against the model it got.
+    report["runner_cpu"] = lib.cpu_model(guest("cat /proc/cpuinfo"))
+    print(f"runner CPU: {report['runner_cpu']}")
+
     def units():
         # Planarian's own services, not the agents it launches.
         listed = guest(
@@ -285,7 +292,7 @@ in
       print(f"SUMMARY idle CPU (mean of the windows) {idle['cpu_percent_of_one_core']}% of a core (windows {idle['cpu_percent_windows']}), "
             f"wakeups {idle['wakeups_per_second']}/s (windows {idle['wakeups_per_second_windows']}), "
             f"resident {idle['resident_mb']} MB (windows {idle['resident_mb_windows']}), "
-            f"median {idle['cpu_percent_median']}%, runner calibration {idle['runner_calibration_s']} s")
+            f"median {idle['cpu_percent_median']}%, runner calibration {idle['runner_calibration_s']} s, runner CPU {report['runner_cpu']}")
       # The budget (a ratchet: failing it fails this test).
       assert idle["cpu_percent_of_one_core"] < 0.5, f"idle CPU {idle['cpu_percent_of_one_core']}% of a core"
       assert idle["resident_mb"] < 50, f"resident {idle['resident_mb']} MB"
@@ -296,7 +303,8 @@ in
     name = "planarian-invisibility";
     skipTypeCheck = true;
     # A probe and up to 24 game runs (about 11 min each on a normal runner,
-    # with the stop/start between them): about 4.5 h; the round budget below
+    # about 16 on a slow one, with the stop/start between them): about 4.5 h
+    # (6.5 h slow, so a slow runner gets fewer rounds); the round budget below
     # keeps a slow runner inside the limit, and bench.yml's job timeout is
     # longer than this.
     globalTimeout = 20400;
@@ -328,7 +336,14 @@ in
             vm_guard.bounded(lambda: machine.wait_for_unit("planarian-ready.target"), 960, "planarian-ready.target")  # 900 s
             guest("systemctl unmask --runtime planarian-failed@absent.target")
 
-    def run(cond, i, limit=900):
+    # A run's limit. The demo is the same every run (35534 frames), so only the
+    # runner's speed moves the time it needs: about 610-680 s on a Xeon 6975P-C
+    # (56 fps) and about 950-1000 s on a Xeon Platinum 8573C (36-38 fps, run
+    # 47675026980, where 900 s cut every run off). A run ends when the demo
+    # does, so a longer limit costs nothing on a fast runner.
+    RUN_LIMIT_S = 1500
+
+    def run(cond, i, limit=RUN_LIMIT_S):
         assert demo
         out = f"/tmp/mh/{cond}-{i}"
         guest(f"rm -rf {out}; mkdir -p {out}")
@@ -403,8 +418,9 @@ in
                 worst_round_s = max(worst_round_s, time.monotonic() - round_began)
                 # A first round without one frame-time sample will not get
                 # better: stop, and say so, instead of spending hours.
-                if i == 0 and all(runs[c][0]["p99_ms"] is None for c in runs):
-                    report["game"]["error"] = "the first round recorded no frame times"
+                err = lib.first_round_error([runs[c][0] for c in runs], RUN_LIMIT_S, report["runner_cpu"]) if i == 0 else None
+                if err:
+                    report["game"]["error"] = err
                     break
             report["game"]["rounds_done"] = len(runs["stopped"])
             report["game"]["runs"] = runs
