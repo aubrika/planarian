@@ -21,13 +21,19 @@ pub const LEGEND: &str = "Each box says what the unit is doing now, in words, wi
     Select a unit to see what it needs and what needs it. Hatched: left alone on request. A clock: no fresh evidence.";
 
 /// A box in the graph.
-pub const NODE: Size = Size::new(214.0, 66.0);
+pub const NODE: Size = Size::new(214.0, 88.0);
+/// The narrowest canvas that holds one box; narrower windows scroll sideways.
+pub const MIN_WIDTH: f32 = NODE.width + 2.0 * PAD;
+/// Room for a box's state words: the box less its margins, the shape and the
+/// stale clock. Every state's words must fit it (tested).
+pub const STATE_WIDTH: f32 = NODE.width - 16.0 - 18.0 - 18.0;
 const GAP: f32 = 12.0;
 const PAD: f32 = 12.0;
 const GROUP_HEAD: f32 = 28.0;
 const LEGEND_H: f32 = 34.0;
 const TITLE_SIZE: f32 = 14.0;
 const SMALL_SIZE: f32 = 12.0;
+const ID_SIZE: f32 = 10.0;
 
 /// The prefix of Planarian's own hold helpers (`planarian-hold@<unit>`): one
 /// per network tool, internal machinery rather than something the user runs.
@@ -150,19 +156,22 @@ pub enum Tone {
     Changed,
 }
 
-/// The words for a unit's state and its tone. A held unit says so.
-pub fn state(n: &GraphNode, held: bool) -> (String, Tone) {
+/// The short words a box shows for a unit's state, and its tone. They are
+/// short on purpose: they must fit [`STATE_WIDTH`] whole (a test pins it), so
+/// the state is never cut off. Whether the unit's traffic is held is a badge of
+/// its own, not part of these words.
+pub fn state_words(n: &GraphNode) -> (&'static str, Tone) {
     use UnitStatus as S;
     if is_internal(&n.unit) {
         // A hold helper is active exactly while it holds its unit's traffic.
         return match &n.health {
-            S::Failed(_) => ("hold failed".to_string(), Tone::Bad),
-            S::Transitioning => ("hold starting or stopping".to_string(), Tone::Attention),
-            _ if n.observed.starts_with("Active") => ("holding its unit's traffic".to_string(), Tone::Bad),
-            _ => ("not holding".to_string(), Tone::Quiet),
+            S::Failed(_) => ("hold failed", Tone::Bad),
+            S::Transitioning => ("hold changing", Tone::Attention),
+            _ if n.observed.starts_with("Active") => ("holding traffic", Tone::Bad),
+            _ => ("not holding", Tone::Quiet),
         };
     }
-    let (words, tone) = match &n.health {
+    match &n.health {
         S::Failed(_) => ("failed", Tone::Bad),
         S::Overridden(d) => (
             match d {
@@ -174,32 +183,51 @@ pub fn state(n: &GraphNode, held: bool) -> (String, Tone) {
             Tone::Changed,
         ),
         _ if n.suppressed => ("left alone by you", Tone::Changed),
-        S::Degraded(_) => ("running, health check failing", Tone::Attention),
+        S::Degraded(_) => ("unhealthy", Tone::Attention),
         S::Running => ("running", Tone::Good),
         S::Bound => ("driver bound", Tone::Good),
         S::Transitioning => ("starting or stopping", Tone::Attention),
-        S::Stopped if n.expected && n.desired == "Running" => ("stopped, should be running", Tone::Attention),
+        S::Stopped if n.expected && n.desired == "Running" => ("stopped, wanted", Tone::Attention),
         S::Stopped => ("stopped", Tone::Quiet),
         S::Unknown => ("no recent data", Tone::Quiet),
         S::Absent => ("not present", Tone::Quiet),
         S::Detected => ("no driver bound", Tone::Quiet),
         S::NotExpected => ("not needed now", Tone::Quiet),
-    };
-    if held { (format!("{words} · traffic held"), Tone::Bad) } else { (words.to_string(), tone) }
+    }
 }
 
-/// An upper estimate of a glyph's width in ems for the console's font (Fira
-/// Sans): narrow letters and punctuation are cheap, `m`, `w`, `@` and anything
-/// outside ASCII are charged a full em, capitals 0.78. The canvas cannot
-/// measure text, so every estimate is on the generous side.
+/// The tone of a unit's box: a held unit is `Bad` whatever else it is.
+pub fn box_tone(n: &GraphNode, held: bool) -> Tone {
+    if held { Tone::Bad } else { state_words(n).1 }
+}
+
+/// The words for a unit's state in full (the detail panel, the summary): the
+/// short words, and "traffic held" for a held unit.
+pub fn state(n: &GraphNode, held: bool) -> (String, Tone) {
+    let (words, _) = state_words(n);
+    if held { (format!("{words} · traffic held"), Tone::Bad) } else { (words.to_string(), state_words(n).1) }
+}
+
+/// An upper estimate of a glyph's width in ems for a sans-serif font: narrow
+/// letters and punctuation are cheap, `m`, `w`, `%` and anything outside ASCII
+/// are charged a full em, `@` a little more, wide symbols (`&`, `+`, `=`) 0.9,
+/// capitals 0.82, everything else 0.66. A test
+/// checks it is no smaller than the real advance of every printable ASCII
+/// character in Fira Sans (the font the console bundles) and, where installed,
+/// DejaVu Sans (among the widest common sans fonts); the canvas cannot measure
+/// text, so the estimate is generous.
 pub fn glyph_em(c: char) -> f32 {
     match c {
-        'i' | 'j' | 'l' | 't' | 'f' | 'r' | 'I' | '.' | ',' | ':' | ';' | '\'' | '!' | '|' | ' ' | '(' | ')' | '-'
-        | '/' => 0.42,
-        'm' | 'w' | 'M' | 'W' | '@' | '%' => 1.0,
+        'i' | 'j' | 'l' | 't' | 'f' | 'r' | 'I' | '.' | ',' | ':' | ';' | '\'' | '!' | '|' | ' ' | '(' | ')' | '-' => {
+            0.42
+        }
+        '/' => 0.55,
+        'm' | 'w' | 'M' | 'W' | '%' => 1.0,
+        '@' => 1.05,
+        '&' | '#' | '+' | '<' | '=' | '>' | '^' | '~' => 0.9,
         c if !c.is_ascii() => 1.0,
-        c if c.is_uppercase() => 0.78,
-        _ => 0.62,
+        c if c.is_uppercase() => 0.82,
+        _ => 0.66,
     }
 }
 
@@ -331,6 +359,9 @@ pub fn summary(r: &ConsoleReport, show_internal: bool) -> String {
 /// Where everything goes, for one width.
 #[derive(Clone, Debug, Default)]
 pub struct Placed {
+    /// The canvas width the layout needs: the asked width, or [`MIN_WIDTH`]
+    /// when the window is narrower (the view then scrolls sideways).
+    pub width: f32,
     pub groups: Vec<(Group, Rectangle)>,
     pub nodes: BTreeMap<UnitId, Rectangle>,
     pub height: f32,
@@ -340,9 +371,10 @@ pub struct Placed {
 /// rows, alphabetical by the title shown.
 pub fn layout(r: &ConsoleReport, show_internal: bool, width: f32) -> Placed {
     let visible = visible(r, show_internal);
-    let inner = (width - 2.0 * PAD).max(NODE.width);
+    let width = width.max(MIN_WIDTH);
+    let inner = width - 2.0 * PAD;
     let per_row = (((inner + GAP) / (NODE.width + GAP)).floor() as usize).max(1);
-    let mut out = Placed::default();
+    let mut out = Placed { width, ..Placed::default() };
     let mut y = LEGEND_H;
     for g in Group::ORDER {
         let mut units: Vec<&GraphNode> = visible.iter().copied().filter(|n| group_of(&n.unit) == g).collect();
@@ -352,7 +384,7 @@ pub fn layout(r: &ConsoleReport, show_internal: bool, width: f32) -> Placed {
         units.sort_by_cached_key(|n| (label(&n.unit).title.to_lowercase(), n.unit.clone()));
         let rows = units.len().div_ceil(per_row);
         let h = GROUP_HEAD + rows as f32 * (NODE.height + GAP) + PAD - GAP;
-        out.groups.push((g, Rectangle::new(Point::new(0.0, y), Size::new(width.max(NODE.width + 2.0 * PAD), h))));
+        out.groups.push((g, Rectangle::new(Point::new(0.0, y), Size::new(width, h))));
         for (i, n) in units.iter().enumerate() {
             let (row, col) = (i / per_row, i % per_row);
             let at =
@@ -595,7 +627,8 @@ impl Graph<'_> {
             let Some(rect) = placed.nodes.get(&n.unit) else { continue };
             let at = rect.position();
             let is_held = held.contains(&n.unit);
-            let (words, tone) = state(n, is_held);
+            let (words, _) = state_words(n);
+            let tone = box_tone(n, is_held);
             let path = Path::rounded_rectangle(at, NODE, 6.0.into());
             f.fill(&path, if n.stale { Color::from_rgb8(0x2e, 0x31, 0x35) } else { RAISED });
             if n.suppressed {
@@ -623,17 +656,29 @@ impl Graph<'_> {
             );
             let l = label(&n.unit);
             let inner = NODE.width - 16.0;
-            // Title, then the state in words with its shape; both ellipsized to the box.
+            // The title, the raw id small under it, then the state in words with
+            // its shape: each ellipsized to the box. The state words are short
+            // enough to fit whole.
             fitted(f, Point::new(at.x + 8.0, at.y + 5.0), inner, &l.title, TITLE_SIZE, TEXT);
-            shape(f, tone, Point::new(at.x + 14.0, at.y + 33.0), 5.5);
-            fitted(
-                f,
-                Point::new(at.x + 26.0, at.y + 26.0),
-                inner - 18.0 - if n.stale { 18.0 } else { 0.0 },
-                &words,
-                SMALL_SIZE,
-                tone_color(tone),
-            );
+            fitted(f, Point::new(at.x + 8.0, at.y + 24.0), inner, &l.id, ID_SIZE, MUTED);
+            shape(f, tone, Point::new(at.x + 14.0, at.y + 49.0), 5.5);
+            fitted(f, Point::new(at.x + 26.0, at.y + 42.0), STATE_WIDTH, words, SMALL_SIZE, tone_color(tone));
+            if is_held {
+                // A badge of its own, so the hold is never cut off with the words.
+                let pill = Path::rounded_rectangle(
+                    Point::new(at.x + NODE.width - 52.0, at.y + NODE.height - 22.0),
+                    Size::new(44.0, 16.0),
+                    8.0.into(),
+                );
+                f.fill(&pill, tone_color(Tone::Bad));
+                f.fill_text(Text {
+                    content: "HELD".to_string(),
+                    position: Point::new(at.x + NODE.width - 42.0, at.y + NODE.height - 21.0),
+                    size: 11.0.into(),
+                    color: Color::WHITE,
+                    ..Text::default()
+                });
+            }
             // The three indicators, captioned.
             let dots =
                 [("wants", desired_color(n)), ("is", observed_color(&n.observed)), ("health", health_color(&n.health))];
@@ -652,7 +697,7 @@ impl Graph<'_> {
             }
             if n.stale {
                 // A small clock: no fresh evidence.
-                let c = Point::new(at.x + NODE.width - 16.0, at.y + 35.0);
+                let c = Point::new(at.x + NODE.width - 16.0, at.y + 49.0);
                 let s = Stroke::default().with_color(MUTED).with_width(1.2);
                 f.stroke(&Path::circle(c, 6.0), s);
                 f.stroke(&Path::line(c, Point::new(c.x, c.y - 4.0)), s);
@@ -771,7 +816,7 @@ mod tests {
         // They count as needing a look, and the summary says what is still hidden.
         assert!(summary(&r, false).contains("1 internal hidden"), "{}", summary(&r, false));
         let (words, tone) = state(visible(&r, false).iter().find(|n| n.unit.name.ends_with("@ghost")).unwrap(), false);
-        assert_eq!((words.as_str(), tone), ("holding its unit's traffic", Tone::Bad));
+        assert_eq!((words.as_str(), tone), ("holding traffic", Tone::Bad));
     }
 
     #[test]
@@ -805,24 +850,93 @@ mod tests {
         }
     }
 
+    /// Every status the schema has, with every variant of the ones that carry
+    /// something, as (health, expected, desired, words, tone).
+    fn every_status() -> Vec<(UnitStatus, bool, &'static str, &'static str, Tone)> {
+        use UnitStatus as S;
+        use planarian_schema::{OverrideDesired as O, Reason};
+        vec![
+            (S::Running, true, "Running", "running", Tone::Good),
+            (S::Degraded(vec![]), true, "Running", "unhealthy", Tone::Attention),
+            (S::Stopped, true, "Running", "stopped, wanted", Tone::Attention),
+            (S::Stopped, false, "Running", "stopped", Tone::Quiet),
+            (S::Stopped, true, "Stopped", "stopped", Tone::Quiet),
+            (S::Overridden(O::LeaveAlone), true, "Running", "left alone by you", Tone::Changed),
+            (S::Overridden(O::Stopped), true, "Running", "stopped by you", Tone::Changed),
+            (S::Overridden(O::Absent), true, "Running", "disabled by you", Tone::Changed),
+            (S::Overridden(O::Detected), true, "Running", "detached by you", Tone::Changed),
+            (S::Unknown, true, "Running", "no recent data", Tone::Quiet),
+            (S::Failed(Reason::ExitCode(1)), true, "Running", "failed", Tone::Bad),
+            (S::Failed(Reason::DriverError("x".into())), true, "Running", "failed", Tone::Bad),
+            (S::Failed(Reason::Backend("x".into())), true, "Running", "failed", Tone::Bad),
+            (S::Absent, true, "Running", "not present", Tone::Quiet),
+            (S::Detected, true, "Running", "no driver bound", Tone::Quiet),
+            (S::Bound, true, "Running", "driver bound", Tone::Good),
+            (S::Transitioning, true, "Running", "starting or stopping", Tone::Attention),
+            (S::NotExpected, true, "Running", "not needed now", Tone::Quiet),
+        ]
+    }
+
     #[test]
     fn every_state_has_words_and_a_tone_that_is_not_only_a_colour() {
-        use UnitStatus as S;
-        for (health, want) in [
-            (S::Running, ("running", Tone::Good)),
-            (S::Failed(planarian_schema::Reason::ExitCode(1)), ("failed", Tone::Bad)),
-            (S::Degraded(vec![]), ("running, health check failing", Tone::Attention)),
-            (S::Overridden(planarian_schema::OverrideDesired::Stopped), ("stopped by you", Tone::Changed)),
-            (S::Unknown, ("no recent data", Tone::Quiet)),
-        ] {
-            let (w, t) = state(&node_for(UnitId::service("x"), health, "Active"), false);
-            assert_eq!((w.as_str(), t), want);
+        for (health, expected, desired, words, tone) in every_status() {
+            let mut n = node_for(UnitId::service("x"), health.clone(), "Active");
+            n.expected = expected;
+            n.desired = desired.into();
+            assert_eq!(state_words(&n), (words, tone), "{health:?} expected={expected} desired={desired}");
+            assert_eq!(box_tone(&n, false), tone);
+            // The same with the unit marked "left alone" (suppressed): a plain
+            // status then reads as left alone, a failure still reads as failed.
+            n.suppressed = true;
+            let (w, t) = state_words(&n);
+            if matches!(health, UnitStatus::Failed(_) | UnitStatus::Overridden(_)) {
+                assert_eq!((w, t), (words, tone), "suppressed {health:?}");
+            } else {
+                assert_eq!((w, t), ("left alone by you", Tone::Changed), "suppressed {health:?}");
+            }
         }
-        // Stopped but wanted is a thing to look at; stopped and not wanted is idle.
-        let mut n = node_for(UnitId::service("x"), S::Stopped, "Inactive");
-        assert_eq!(state(&n, false).1, Tone::Attention);
-        n.expected = false;
-        assert_eq!(state(&n, false).1, Tone::Quiet);
+        // Held: the words keep their meaning and the tone is Bad whatever it was.
+        for (health, expected, desired, words, _) in every_status() {
+            let mut n = node_for(UnitId::service("x"), health, "Active");
+            n.expected = expected;
+            n.desired = desired.into();
+            assert_eq!(box_tone(&n, true), Tone::Bad);
+            assert_eq!(state(&n, true).0, format!("{words} · traffic held"));
+            assert_eq!(state(&n, false).0, words);
+        }
+    }
+
+    /// Hold helpers say whether they hold; a failed or changing one is a
+    /// thing to look at.
+    #[test]
+    fn a_hold_helper_says_whether_it_is_holding() {
+        use UnitStatus as S;
+        let mut h = hold("x", true);
+        assert_eq!(state_words(&h), ("holding traffic", Tone::Bad));
+        h = hold("x", false);
+        assert_eq!(state_words(&h), ("not holding", Tone::Quiet));
+        h.health = S::Failed(planarian_schema::Reason::ExitCode(1));
+        assert_eq!(state_words(&h), ("hold failed", Tone::Bad));
+        h.health = S::Transitioning;
+        assert_eq!(state_words(&h), ("hold changing", Tone::Attention));
+    }
+
+    /// The state is never cut off: every state's short words fit the box whole,
+    /// stale or not (a stale box reserves room for its clock), held or not (the
+    /// hold is a badge of its own).
+    #[test]
+    fn a_boxs_state_words_always_fit_whole() {
+        let mut all: Vec<String> = every_status().iter().map(|e| e.3.to_string()).collect();
+        all.extend(["holding traffic", "not holding", "hold failed", "hold changing"].map(String::from));
+        for w in all {
+            assert_eq!(
+                fit_text(&w, STATE_WIDTH, SMALL_SIZE),
+                w,
+                "{w:?} is {} em in {} em",
+                text_em(&w),
+                STATE_WIDTH / SMALL_SIZE
+            );
+        }
     }
 
     #[test]
@@ -840,13 +954,74 @@ mod tests {
     #[test]
     fn the_detail_names_what_a_unit_needs_and_what_needs_it() {
         let r = report(
-            vec![node("app"), node("db")],
-            vec![GraphEdge { from: UnitId::service("app"), to: UnitId::service("db"), kind: EdgeKind::Requires }],
+            vec![node("app"), node("NetworkManager")],
+            vec![
+                GraphEdge {
+                    from: UnitId::service("app"),
+                    to: UnitId::service("NetworkManager"),
+                    kind: EdgeKind::Requires,
+                },
+                GraphEdge { from: UnitId::service("app"), to: UnitId::service("db"), kind: EdgeKind::Wants },
+                // Ordering and diagnostic edges are not needs.
+                GraphEdge {
+                    from: UnitId::service("NetworkManager"),
+                    to: UnitId::service("app"),
+                    kind: EdgeKind::Ordering,
+                },
+            ],
         );
         let d = detail(&r, &r.nodes[0]);
-        assert_eq!(d.needs, vec!["db".to_string()]);
+        // A mapped unit reads "title (name)"; an unmapped one is just its name.
+        assert_eq!(d.needs, vec!["Network Manager (NetworkManager)".to_string(), "db".to_string()]);
         assert!(d.needed_by.is_empty());
-        assert_eq!(detail(&r, &r.nodes[1]).needed_by, vec!["app".to_string()]);
+        let d = detail(&r, &r.nodes[1]);
+        assert_eq!(d.needed_by, vec!["app".to_string()]);
+        assert!(d.needs.is_empty());
+        assert_eq!((d.title.as_str(), d.id.as_str()), ("Network Manager", "service:NetworkManager"));
+    }
+
+    #[test]
+    fn the_detail_says_when_traffic_is_held_and_when_evidence_is_stale() {
+        let mut stale = node("tunnel");
+        stale.stale = true;
+        let r = report(vec![stale, hold("tunnel", true), node("calm")], vec![]);
+        let d = detail(&r, &r.nodes[0]);
+        assert_eq!(d.state, "running · traffic held");
+        assert!(d.lines.iter().any(|l| l == "Its network traffic is blocked until it is back."), "{:?}", d.lines);
+        assert!(d.lines.iter().any(|l| l == "No fresh evidence of its state."), "{:?}", d.lines);
+        assert!(d.lines.iter().any(|l| l.starts_with("wants: Running")), "{:?}", d.lines);
+        let calm = detail(&r, &r.nodes[2]);
+        assert_eq!(calm.state, "running");
+        assert!(!calm.lines.iter().any(|l| l.contains("blocked") || l.contains("fresh")), "{:?}", calm.lines);
+        let mut off = node("later");
+        off.expected = false;
+        assert!(detail(&report(vec![off.clone()], vec![]), &off).lines[0].ends_with("(not now)"));
+    }
+
+    /// The estimate is a real upper bound: no printable ASCII character is
+    /// wider in Fira Sans (bundled) or, where installed, DejaVu Sans (among the
+    /// widest common sans fonts) than `glyph_em` says.
+    #[test]
+    fn the_glyph_estimate_is_no_smaller_than_the_real_fonts() {
+        let mut fonts: Vec<(String, Vec<u8>)> =
+            vec![("Fira Sans".to_string(), iced_graphics::text::FIRA_SANS_REGULAR.to_vec())];
+        if let Ok(b) = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf") {
+            fonts.push(("DejaVu Sans".to_string(), b));
+        }
+        let mut too_small: Vec<String> = vec![];
+        for (name, bytes) in fonts {
+            let face = ttf_parser::Face::parse(&bytes, 0).expect("a font");
+            let upm = f32::from(face.units_per_em());
+            for c in (0x20u8..0x7f).map(char::from) {
+                let adv = face.glyph_index(c).and_then(|g| face.glyph_hor_advance(g)).map(|a| f32::from(a) / upm);
+                if let Some(adv) = adv
+                    && glyph_em(c) < adv
+                {
+                    too_small.push(format!("{name}: {c:?} is {adv:.3} em, estimated {} em", glyph_em(c)));
+                }
+            }
+        }
+        assert!(too_small.is_empty(), "{too_small:#?}");
     }
 
     #[test]
@@ -901,34 +1076,66 @@ mod tests {
             }
         }
 
-        /// The layout puts every visible unit in exactly one box inside the
-        /// width, boxes never overlap, a hidden helper never gets one, and the
-        /// height covers the last box.
+        /// A wider box never shows less: the fitted text grows with the width.
+        #[test]
+        fn fitted_text_grows_with_the_width(s in "\\PC{0,60}", w1 in 4.0f32..260.0, extra in 0.0f32..120.0, size in 9.0f32..18.0) {
+            let (a, b) = (fit_text(&s, w1, size), fit_text(&s, w1 + extra, size));
+            prop_assert!(a.chars().count() <= b.chars().count(), "{a:?} then {b:?}");
+        }
+
+        /// The layout puts every visible unit in exactly one box, whatever the
+        /// window width (a narrow one gets the minimum width and scrolls), with
+        /// every box and panel inside the canvas, boxes never overlapping,
+        /// panels stacked without overlap, each box inside its own panel, a
+        /// hidden helper never placed, the height covering the last panel, and
+        /// the links (which the layout ignores) never changing any of it.
         #[test]
         fn the_layout_places_each_visible_unit_once_without_overlap(
             names in proptest::collection::btree_set("[a-z]{1,8}", 0..30),
             helpers in proptest::collection::btree_set("[a-z]{1,8}", 0..30),
-            width in 120.0f32..1800.0,
+            links in proptest::collection::vec((0usize..60, 0usize..60, 0u8..3), 0..40),
+            width in 1.0f32..1800.0,
             show_internal in any::<bool>(),
         ) {
             let mut nodes: Vec<GraphNode> = names.iter().map(|n| node(n)).collect();
             nodes.extend(helpers.iter().map(|h| hold(h, true)));
-            let r = report(nodes, vec![]);
+            let edges: Vec<GraphEdge> = links
+                .iter()
+                .filter(|(a, b, _)| *a < nodes.len() && *b < nodes.len())
+                .map(|(a, b, k)| GraphEdge {
+                    from: nodes[*a].unit.clone(),
+                    to: nodes[*b].unit.clone(),
+                    kind: [EdgeKind::Requires, EdgeKind::Wants, EdgeKind::Ordering][*k as usize],
+                })
+                .collect();
+            let bare = report(nodes.clone(), vec![]);
+            let r = report(nodes, edges);
             let p = layout(&r, show_internal, width);
+            let q = layout(&bare, show_internal, width);
+            prop_assert_eq!(&p.nodes, &q.nodes);
+            prop_assert_eq!(p.width, width.max(MIN_WIDTH));
             let shown: BTreeSet<UnitId> = visible(&r, show_internal).iter().map(|n| n.unit.clone()).collect();
             prop_assert_eq!(p.nodes.keys().cloned().collect::<BTreeSet<_>>(), shown.clone());
             for n in &r.nodes {
-                // A helper is placed only when shown (asked for, in trouble, or
-                // with no box for its unit); every other unit always is.
                 prop_assert!(shown.contains(&n.unit) || is_internal(&n.unit), "{:?} is hidden", n.unit);
             }
             prop_assert!(show_internal || p.nodes.len() >= names.len());
-            let min_w = NODE.width + 2.0 * PAD;
-            let rects: Vec<&Rectangle> = p.nodes.values().collect();
-            for (i, a) in rects.iter().enumerate() {
-                prop_assert!(a.x >= 0.0 && a.x + a.width <= width.max(min_w) + 0.01);
-                prop_assert!(a.y + a.height <= p.height + 0.01);
-                for b in &rects[i + 1..] {
+            for (g, panel) in &p.groups {
+                prop_assert_eq!(panel.width, p.width);
+                prop_assert!(panel.x >= 0.0 && panel.y + panel.height <= p.height + 0.01, "{g:?} {panel:?}");
+            }
+            for w in p.groups.windows(2) {
+                prop_assert!(w[0].1.y + w[0].1.height <= w[1].1.y, "{:?}", p.groups);
+            }
+            let rects: Vec<(&UnitId, &Rectangle)> = p.nodes.iter().collect();
+            for (i, (u, a)) in rects.iter().enumerate() {
+                prop_assert!(a.x >= 0.0 && a.x + a.width <= p.width + 0.01, "{a:?} runs past {}", p.width);
+                let (_, panel) = p.groups.iter().find(|(g, _)| *g == group_of(u)).expect("its panel");
+                prop_assert!(
+                    a.x >= panel.x && a.x + a.width <= panel.x + panel.width + 0.01 && a.y >= panel.y && a.y + a.height <= panel.y + panel.height + 0.01,
+                    "{a:?} outside its panel {panel:?}"
+                );
+                for (_, b) in &rects[i + 1..] {
                     prop_assert!(!a.intersects(b), "{a:?} overlaps {b:?}");
                 }
             }

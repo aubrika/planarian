@@ -311,14 +311,19 @@ impl Console {
         let (selected, show_internal, show_links, cache) =
             (self.selected.as_ref(), self.show_internal, self.show_links, &self.graph_cache);
         // The canvas is as tall as its groups need, inside a scrollable, so a
-        // long list scrolls instead of squeezing boxes together.
+        // long list scrolls instead of squeezing boxes together; a window
+        // narrower than one box scrolls sideways instead of clipping the boxes.
         let canvas = responsive(move |size| {
-            let height = graph::layout(r, show_internal, size.width).height;
+            let placed = graph::layout(r, show_internal, size.width);
             scrollable(
                 canvas(graph::Graph { report: r, selected, show_internal, show_links, cache })
-                    .width(Fill)
-                    .height(height),
+                    .width(placed.width)
+                    .height(placed.height),
             )
+            .direction(scrollable::Direction::Both {
+                vertical: scrollable::Scrollbar::default(),
+                horizontal: scrollable::Scrollbar::default(),
+            })
             .width(Fill)
             .height(Fill)
             .into()
@@ -374,7 +379,7 @@ impl Console {
                     )
                 };
                 let mut panel = column![
-                    text(d.title).size(18).width(Fill),
+                    text(d.title).size(18).line_height(text::LineHeight::Relative(1.4)).width(Fill),
                     text(d.id).size(12).color(MUTED).width(Fill),
                     text(d.state).size(15).width(Fill),
                 ]

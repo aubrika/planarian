@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 0b85fb7db95351e34828553a19e65aa383770e1ebbff0d92d93a1898b4a7c90e # shrinks to s = "𐺰® 🟰ପ0𖩀0A 🤀ᝠ￼ῖ￼a0¡ ¡ો", max = 1
+cc b68b19196b50f732e0b48c6ebe8b7ee87dec77f291054a2c77fb873b0f0b8bf3 # shrinks to names = {}, helpers = {}, links = [], width = 1.0, show_internal = false
