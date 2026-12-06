@@ -67,6 +67,10 @@ pkgs.testers.runNixOSTest {
     imports = [ self.nixosModules.default (wgg.machine { endpoint = nodes.peer.networking.primaryIPAddress; }) ];
     services.planarian.enable = true;
     services.openssh.enable = true;
+    # Logging only: VERBOSE logs "Connection from" at each TCP accept, before
+    # key exchange and auth. The restart-loop subtest reads it to tell a new
+    # ssh connection made after a legitimate lift from one made while held.
+    services.openssh.settings.LogLevel = "VERBOSE";
     networking.firewall.enable = false;
     users.users.alice = { isNormalUser = true; uid = 1000; openssh.authorizedKeys.keys = [ ssh.snakeOilPublicKey ]; };
     users.users.carol = { isNormalUser = true; uid = 1002; openssh.authorizedKeys.keys = [ ssh.snakeOilPublicKey ]; };
@@ -456,6 +460,7 @@ pkgs.testers.runNixOSTest {
         not_held()
         def mono(unit, prop):
             return int(machine.succeed(f"systemctl show -p {prop} --value {unit}").strip() or 0)
+        proved = {}
         for delay in ["0", "0.05", "0.1", "0.2"]:
             # A new instance by the attested path (§12d: an attested stop
             # holds nothing), so this round's hold can only be the kill's.
@@ -492,32 +497,45 @@ pkgs.testers.runNixOSTest {
             # stands through all of it, and the daemon may legitimately
             # restart the VPN and lift the hold while one runs (catalog
             # 47626790895: the ssh check, two 5 s attempts, connected 0.3 s
-            # after the lift). So: held when it starts; if it fails, as it
-            # should, that is the proof. If it got through, that is a leak
-            # unless this round's hold lifted while it ran and the connection
-            # came after the lift, both read on the machine's own clock.
+            # after the lift). So: held when it starts; if it fails with the
+            # same hold still standing after it, that is the proof (counted:
+            # the loop must have such a proof for each check). If it got
+            # through, that is a leak unless this round's hold lifted while it
+            # ran and the TCP connection was made after the lift, both on the
+            # machine's CLOCK_MONOTONIC (systemd's timestamps' clock).
             hold_unit = "planarian-hold@wireguard-gym.service"
             def fails_while_held(run, what, connected_at):
                 machine.succeed(f"systemctl is-active {hold_unit}")
                 rc, out = run()
+                standing = (machine.execute(f"systemctl is-active {hold_unit}")[0] == 0
+                            and mono(hold_unit, "ActiveEnterTimestampMonotonic") == hold_at)
                 if rc != 0:
+                    if standing:
+                        proved[what] = proved.get(what, 0) + 1
                     return
-                lifted = machine.execute(f"systemctl is-active {hold_unit}")[0] != 0
                 lifted_at = mono(hold_unit, "InactiveEnterTimestampMonotonic")
-                assert lifted and lifted_at > hold_at, f"delay {delay}: {what} got through while held"
+                assert not standing and lifted_at > hold_at, f"delay {delay}: {what} got through while held"
                 at = connected_at(out)
-                assert at * 1e6 >= lifted_at, (
-                    f"delay {delay}: {what} got through at {at} s, before the hold lifted at {lifted_at / 1e6} s")
-            # up_ok(), with when it connected: its start (/proc/uptime) plus
-            # curl's own time to connect.
-            up_timed = (f"s=$(cut -d' ' -f1 /proc/uptime); "
+                assert at >= lifted_at, (
+                    f"delay {delay}: {what} connected at {at / 1e6} s, before the hold lifted at {lifted_at / 1e6} s")
+            # CLOCK_MONOTONIC in microseconds, from the kernel's own report.
+            now_us = "awk '/^now at/ {printf \"%d\", $3 / 1000; exit}' /proc/timer_list"
+            assert machine.succeed(now_us).strip().isdigit(), "no CLOCK_MONOTONIC reading from /proc/timer_list"
+            # up_ok(), with when it connected: CLOCK_MONOTONIC at its start
+            # plus curl's own time to connect.
+            up_timed = (f"s=$({now_us}); "
                         f"curl -sf --max-time 5 -o /dev/null -w '%{{time_connect}}' http://{UP}:8000/ && echo \" $s\"")
+            def up_connected_at(out):
+                connect, start = out.split()
+                return int(start) + int(float(connect) * 1e6)
             def ssh_connected_at(_):
+                # sshd logs the TCP accept ("Connection from", LogLevel
+                # VERBOSE), before any key exchange or authentication.
+                peer_ip = machine.succeed("getent ahostsv4 peer | head -n 1 | cut -d' ' -f1").strip()
                 line = machine.succeed(
-                    "journalctl -b -o short-monotonic --no-pager | grep 'Accepted publickey for alice' | tail -n 1")
-                return float(line.split("]")[0].strip("[ "))
-            fails_while_held(lambda: machine.execute(up_timed, timeout=60), "the upstream",
-                             lambda out: sum(float(x) for x in out.split()))
+                    f"journalctl -b -o short-monotonic --no-pager | grep -F 'Connection from {peer_ip} ' | tail -n 1")
+                return int(float(line.split("]")[0].strip("[ ")) * 1e6)
+            fails_while_held(lambda: machine.execute(up_timed, timeout=60), "the upstream", up_connected_at)
             fails_while_held(lambda: peer.execute(new_ssh("alice"), timeout=60), "a new ssh login", ssh_connected_at)
             # The alarm is not instant: it comes about 15 s to 48 s after the
             # kill (the held tunnel's probe blocks the daemon's tick for 10 s),
@@ -533,6 +551,11 @@ pkgs.testers.runNixOSTest {
             machine.wait_until_succeeds(lan_ok(), timeout=120)
             machine.wait_until_succeeds(tunnel_ok(), timeout=60)
             not_held()
+        # Not weakened by allowing a check that a legitimate lift overtook:
+        # across the rounds, each check failed at least once with its round's
+        # hold standing through all of it.
+        for what in ("the upstream", "a new ssh login"):
+            assert proved.get(what, 0) >= 1, f"{what}: never refused with the hold standing throughout ({proved})"
 
     # The other side of the restart loop: waiting for a run's end must not
     # turn into holding every failure. A network tool that steered nothing
