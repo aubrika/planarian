@@ -664,21 +664,43 @@ fn what_logind_records_of_a_session_is_seen_within_a_tick() {
 #[test]
 fn idle_is_seen_by_the_forced_refresh_within_twelve_ticks() {
     let (fake, mut a) = rig();
+    tick(&fake, &mut a);
+    // A change logind records: this tick reads the sessions.
     fake.w().sessions.push(session("s1", true, false));
+    let before = fake.w().session_lists;
     tick(&fake, &mut a);
-    tick(&fake, &mut a);
+    assert_eq!(fake.w().session_lists - before, 1, "precondition: the reading tick");
+    // IdleHint, right after the read: seen by the forced refresh exactly
+    // `SESSIONS_REFRESH_EVERY` (12 ticks) later, not a tick sooner or later
+    // (prop-auditor, #124: `>` for `>=`, or a bound of 13, must fail).
     fake.w().sessions[0].idle = true;
     let mut seen = None;
-    for t in 1..=13 {
+    for t in 1..=14 {
         tick(&fake, &mut a);
         if a.sessions[0].idle {
             seen = Some(t);
             break;
         }
     }
-    let t = seen.expect("idle never seen");
-    assert!(t <= 12, "idle seen after {t} ticks");
-    assert!(t > 1, "idle is not in the fingerprint, so not seen at once ({t}): the fake models logind's file");
+    assert_eq!(SESSIONS_REFRESH_EVERY.0 / TICK.0, 12);
+    assert_eq!(seen, Some(12), "idle first seen on the twelfth tick after the read");
+}
+
+/// The fingerprint is taken before the read, so a change that lands after
+/// the read (or between the stat and the read) is read on the next tick;
+/// taken after the read, it would already include the change and hide it
+/// until the forced refresh (prop-auditor, #124).
+#[test]
+fn a_change_that_lands_during_the_read_is_read_on_the_next_tick() {
+    let (fake, mut a) = rig();
+    tick(&fake, &mut a);
+    fake.w().sessions.push(session("s1", false, false));
+    // The read sees s1 inactive; just after it, s1 becomes Active.
+    fake.w().sessions_after_read = Some(vec![session("s1", true, false)]);
+    tick(&fake, &mut a);
+    assert!(!a.sessions[0].active, "precondition: the read came before the change");
+    tick(&fake, &mut a);
+    assert!(a.sessions[0].active, "the change is read on the next tick");
 }
 
 /// D27, fail closed: a failed read leaves no stale list and is tried again

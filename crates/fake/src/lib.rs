@@ -257,6 +257,9 @@ pub struct World {
     pub session_dir_unreadable: bool,
     /// `sessions` fails (logind does not answer).
     pub sessions_fail: bool,
+    /// The sessions as they become just after the next `sessions` read (a
+    /// change that lands while it runs).
+    pub sessions_after_read: Option<Vec<SessionInfo>>,
     /// What a systemd command (`list`, `observe`, `ended_by`, one
     /// `observe_many`) costs, charged to the fake clock as the real ones are.
     pub command_cost: Millis,
@@ -1675,7 +1678,11 @@ impl SessionBackend for Fake {
         if w.sessions_fail {
             return Err(Outcome::Failed("loginctl list-sessions failed (scripted)".into()));
         }
-        Ok(w.sessions.clone())
+        let read = w.sessions.clone();
+        if let Some(next) = w.sessions_after_read.take() {
+            w.sessions = next;
+        }
+        Ok(read)
     }
 
     fn sessions_fingerprint(&self) -> Option<u64> {

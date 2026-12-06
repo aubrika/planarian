@@ -213,6 +213,21 @@ pub fn released(o: &Override) -> Option<UnitId> {
 mod tests {
     use super::*;
 
+    /// Only a template (`prefix@`) has instances: a plain tool whose name is
+    /// a prefix of another unit's does not make that unit its instance, in
+    /// the listing's trigger or in the unmanaged set (prop-auditor, #124).
+    #[test]
+    fn only_a_template_has_instances() {
+        let tools: BTreeSet<String> = ["wg".to_string(), "vpn@".to_string()].into();
+        let (extra, a) = (UnitId::service("wg-extra"), UnitId::service("vpn@a"));
+        assert!(!instance_of_a_tool(&extra, &tools), "wg is no template");
+        assert!(instance_of_a_tool(&a, &tools));
+        assert!(!instance_of_a_tool(&UnitId::service("vpn@"), &tools), "the template itself is no instance");
+        let listed = vec![extra.clone(), a.clone()];
+        let got = unmanaged_set(&tools, Some(&listed), &BTreeSet::new(), &BTreeSet::new(), &UnitDefs::new());
+        assert_eq!(got, [UnitId::service("wg"), a].into(), "the plain tool, and only vpn@a of the listed");
+    }
+
     #[test]
     fn the_hold_unit_names_its_unit_and_back() {
         let wg = UnitId::service("wireguard-gym");
