@@ -3054,6 +3054,224 @@ fn a_spent_hold_budget_does_not_move_the_restart() {
     assert_eq!(hung, plain, "a spent hold budget moved the restart");
 }
 
+/// D32: a held network tool killed outside Planarian, one tick on: the next
+/// tick's incident would restart it (the baseline). Returns the rig.
+fn killed_held_tool() -> (Rig, UnitId) {
+    let web = UnitId::service("gym-web");
+    let mut r = rig_with_network_tool(true, true);
+    r.ticks(3);
+    r.fake.w().kill(&web);
+    r.ticks(1);
+    (r, web)
+}
+
+fn restarts(r: &Rig) -> usize {
+    r.calls("restart(service:gym-web)")
+}
+
+/// D32 (a): the tick read the unit down before its probes; a person started
+/// it after that read. The repair's second look sees it running: no
+/// restart, then or after; the hold lifts once it is Ready, with one alarm.
+#[test]
+fn a_unit_started_after_the_ticks_read_is_not_restarted_by_the_repair() {
+    let (mut r, web) = killed_held_tool();
+    r.fake.w().set_after_observe.insert(web.clone(), Observed::Active);
+    r.ticks(1);
+    assert_eq!(restarts(&r), 0, "a running unit was restarted: {:?}", r.core.notices);
+    r.ticks(10);
+    assert_eq!(restarts(&r), 0, "{:?}", r.core.notices);
+    assert_eq!(r.status("service:gym-web"), UnitStatus::Running);
+    assert!(!r.fake.w().held.contains(&web), "the hold lifts once it is back");
+    assert_eq!(hold_alarms(&r, &web), 1, "{:?}", r.core.notices);
+    // Well since: the incident closes once it has been stable that long.
+    let stable = (planarian_incident::STABILIZATION.0 / planarian_state::TICK.0) as usize + 2;
+    r.ticks(stable);
+    assert_eq!(restarts(&r), 0, "{:?}", r.core.notices);
+    assert!(r.core.incidents.active_for(&web).is_none(), "the incident closes");
+    // Its skip is not carried into the next incident.
+    assert!(!r.core.repair_skips.contains_key(&web), "a closed incident's skips were kept");
+}
+
+/// D32 (review): a unit down at every tick's read and up at every second look
+/// (systemd restarting it in a loop) forgoes at most `REPAIR_SKIPS_MAX`
+/// repairs in a row; then it is repaired as before, into the incident's
+/// attempts, backoff and escalation.
+#[test]
+fn a_unit_flapping_between_the_two_reads_is_repaired_after_the_bound() {
+    let (mut r, web) = killed_held_tool();
+    let mut repaired_at = None;
+    for t in 1..=(REPAIR_SKIPS_MAX as usize + 4) {
+        {
+            let mut w = r.fake.w();
+            if w.units.get(&web).is_some_and(|u| u.observed == Observed::Active) {
+                w.kill(&web);
+            }
+            w.set_after_observe.insert(web.clone(), Observed::Active);
+        }
+        r.ticks(1);
+        if repaired_at.is_none() && restarts(&r) >= 1 {
+            repaired_at = Some(t);
+            // A repair made starts the count again.
+            assert!(!r.core.repair_skips.contains_key(&web), "the skips were not reset by the repair");
+        }
+    }
+    let t = repaired_at.expect("never repaired: the skips are unbounded");
+    assert_eq!(t, REPAIR_SKIPS_MAX as usize + 1, "repaired on tick {t}, not just past the bound");
+    assert!(r.core.incidents.active_for(&web).is_some_and(|i| !i.attempts.is_empty()), "counted as an attempt");
+}
+
+/// D32: the second look is charged to the shared second-look budget
+/// (`RESIDUE_LOOK_WAIT`, D29's one bound): its read's time comes off it.
+#[test]
+fn the_second_look_is_charged_to_the_shared_budget() {
+    let (mut r, web) = killed_held_tool();
+    {
+        let mut w = r.fake.w();
+        w.set_after_observe.insert(web.clone(), Observed::Active);
+        w.command_cost = Millis(1_000);
+    }
+    r.ticks(1);
+    assert_eq!(restarts(&r), 0, "precondition: the second look was made and found it started");
+    assert_eq!(r.core.residue_left, Millis(RESIDUE_LOOK_WAIT.0 - 1_000), "the look's read was not charged");
+}
+
+/// D32 (prop-auditor, #128): the second look is only for a target read down.
+/// A Degraded unit (systemd Active, a Readiness probe failing) is repaired
+/// in the very tick its incident appears, not skipped (its second look
+/// would read Active), and not after `REPAIR_SKIPS_MAX` skips either.
+#[test]
+fn a_degraded_unit_is_restarted_in_the_tick_its_incident_appears() {
+    let web = UnitId::service("gym-web");
+    let mut r = rig_with_network_tool(true, true);
+    r.ticks(3);
+    r.fake.w().blocked.insert(web.clone());
+    // Past the startup grace (a Degraded unit is not divergent within it).
+    let window = (planarian_incident::STARTUP_GRACE.0 / planarian_state::TICK.0) as u8 + 12;
+    let (mut opened, mut repaired) = (None, None);
+    for t in 1..=window {
+        r.ticks(1);
+        if opened.is_none() && r.core.incidents.active_for(&web).is_some() {
+            opened = Some(t);
+        }
+        if repaired.is_none() && restarts(&r) >= 1 {
+            repaired = Some(t);
+        }
+    }
+    assert!(matches!(r.status("service:gym-web"), UnitStatus::Degraded(_)), "precondition: Degraded");
+    assert!(opened.is_some(), "precondition: an incident opened");
+    assert_eq!(repaired, opened, "a Degraded unit's repair waited: {:?}", r.core.notices);
+}
+
+/// D32 (prop-auditor, #128): a unit read cleanly Stopped (a Security
+/// service's stop outside Planarian is a fault, §11, so repaired) and started
+/// by a person after the tick's read is not restarted either.
+#[test]
+fn a_unit_read_stopped_and_started_after_the_read_is_not_restarted() {
+    let run = |person: bool| {
+        let web = UnitId::service("gym-web");
+        let mut r = rig_with_network_tool(true, true);
+        {
+            let mut w = r.fake.w();
+            for g in w.gens.values_mut() {
+                if let Some(d) = g.eval.units.get_mut(&web) {
+                    d.sensitivity.security = true;
+                }
+            }
+            if let Some(d) = w.base_units.get_mut(&web) {
+                d.sensitivity.security = true;
+            }
+        }
+        r.ticks(3);
+        r.fake.w().stop_out_of_band(&web);
+        r.ticks(1);
+        assert!(matches!(r.status("service:gym-web"), UnitStatus::Stopped), "precondition: read Stopped");
+        if person {
+            r.fake.w().set_after_observe.insert(web.clone(), Observed::Active);
+        }
+        r.ticks(1);
+        restarts(&r)
+    };
+    assert_eq!(run(false), 1, "precondition: a Security unit's stop is repaired in that tick");
+    assert_eq!(run(true), 0, "restarted though a person had started it");
+}
+
+/// D32 (b): still down at the second look: repaired in that tick, as before.
+#[test]
+fn a_unit_still_down_at_the_second_look_is_restarted() {
+    let (mut r, _) = killed_held_tool();
+    let looks = r.fake.w().observe_single_calls;
+    r.ticks(1);
+    assert_eq!(restarts(&r), 1, "{:?}", r.core.notices);
+    assert!(r.fake.w().observe_single_calls > looks, "precondition: the second look was made");
+}
+
+/// D32 (c): an unreadable second look is not "started": repaired (fail
+/// toward the repair), even though a person had started it.
+#[test]
+fn an_unreadable_second_look_restarts() {
+    let (mut r, web) = killed_held_tool();
+    {
+        let mut w = r.fake.w();
+        w.set_after_observe.insert(web.clone(), Observed::Active);
+        w.unreadable_after_observe.insert(web.clone());
+    }
+    r.ticks(1);
+    assert_eq!(restarts(&r), 1, "{:?}", r.core.notices);
+}
+
+/// D32 (d): the second look shares residue's per-tick budget
+/// (`RESIDUE_LOOK_WAIT`, D29's one bound); spent, the repair goes ahead as
+/// before, without a look.
+#[test]
+fn a_spent_second_look_budget_restarts_as_before() {
+    let (mut r, web) = killed_held_tool();
+    {
+        let mut w = r.fake.w();
+        // Residue's own second look, on a unit stopped outside Planarian and
+        // started again just after the read (let off: nothing recorded, no
+        // second observation), spends the whole budget: every read takes
+        // longer than it.
+        let flap = UnitId::service("gym-flap");
+        w.stop_out_of_band(&flap);
+        w.set_after_observe.insert(flap, Observed::Active);
+        w.command_cost = Millis(RESIDUE_LOOK_WAIT.0 + 1_000);
+        w.set_after_observe.insert(web.clone(), Observed::Active);
+    }
+    r.ticks(1);
+    assert_eq!(restarts(&r), 1, "{:?}", r.core.notices);
+}
+
+/// D32 (e): being started (Transitioning) counts as started: no restart.
+#[test]
+fn a_unit_being_started_at_the_second_look_is_not_restarted() {
+    let (mut r, web) = killed_held_tool();
+    let now = r.fake.w().now;
+    r.fake.w().set_after_observe.insert(
+        web.clone(),
+        Observed::Transitioning { from: Box::new(Observed::Failed(Reason::ExitCode(137))), since: now },
+    );
+    r.ticks(1);
+    assert_eq!(restarts(&r), 0, "{:?}", r.core.notices);
+}
+
+/// D32 (f): a skipped repair is no attempt: the incident's budget is
+/// untouched, and a real failure later is repaired as any other.
+#[test]
+fn a_skipped_repair_costs_no_attempt() {
+    let (mut r, web) = killed_held_tool();
+    r.fake.w().set_after_observe.insert(web.clone(), Observed::Active);
+    r.ticks(1);
+    assert_eq!(restarts(&r), 0);
+    if let Some(i) = r.core.incidents.active_for(&web) {
+        assert!(i.attempts.is_empty(), "the skip was recorded as an attempt: {:?}", i.attempts);
+        assert_eq!(i.budget_left, planarian_incident::BUDGET, "the skip spent budget");
+    }
+    r.ticks(10);
+    r.fake.w().kill(&web);
+    r.ticks(5);
+    assert_eq!(restarts(&r), 1, "a real failure was not repaired: {:?}", r.core.notices);
+}
+
 /// Killed outside Planarian (SIGKILL; OnFailure= holds it): a fault, never
 /// the inferred intent of the residue rule. Restarted at once without
 /// asking, alarmed once, and the hold lifts once it is back.
