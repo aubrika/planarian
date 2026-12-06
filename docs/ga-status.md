@@ -1,13 +1,14 @@
 # Phase A gate (GA) status
 
 Where Planarian stands against the Phase A exit gate (SPEC §4), with the
-evidence for each criterion and how to reproduce it. Updated 2026-12-05,
-from one commit and two runs on it: **`10d4da4`** (main after #121), the
-whole VM catalog, "VM tests" run **47515463066** (dispatched, no ids; 129 of
-129 jobs succeeded), and CI run **47515454198** (`rust`, `nix`, `kani`: all
+evidence for each criterion and how to reproduce it. Updated 2026-12-06,
+from one commit and two runs on it: **`9de94d1`** (main after #125), the
+whole VM catalog, "VM tests" run **47669709951** (dispatched, no ids; 129 of
+129 jobs succeeded), and CI run **47669693153** (`rust`, `nix`, `kani`: all
 succeeded). The benchmark runs it cites are named where they appear; none is
-a run on `10d4da4` itself (the benchmark is not part of the catalog run), and
-the table in criterion 4 says which heads share `10d4da4`'s product code.
+a run on `9de94d1` itself (the benchmark is not part of the catalog run): they
+are runs on #124's branch, whose product code is main's (`7ca0ed2`; the commits
+after it add tests only).
 
 What this refresh covers: rule 19(f), the catalog and proof figures, the
 bypass-register counts and the benchmark runs since the 2026-11-09 version.
@@ -26,26 +27,26 @@ the epic's gate checklist (issue #7) is ticked. Where rule 19 stands:
 | (c) Documentation sweep | Done (as of 2026-11-01) |
 | (d) §28's required changes | As of 2026-11-01 (not refreshed here): done in PR #6 except what issue #7 lists |
 | (e) §15 harness contract, §17a accounting checks | Done (as of 2026-11-01; the strict runs of 2026-11-09 below enforce it): runners nonzero on ERROR/FAIL/PARTIAL and on an UNSUPPORTED must-pass or acceptance entry without a `docs/deviations.md` waiver; CI strict; the accounting checked |
-| (f) One whole VM catalog run, this file from it | **Done on `10d4da4`: run 47515463066, 129 of 129 jobs succeeded** (below) |
+| (f) One whole VM catalog run, this file from it | **Done on `9de94d1`: run 47669709951, 129 of 129 jobs succeeded** (below) |
 
-The bypass register (`docs/bypasses.md`) at `10d4da4` has no open High row; open Medium: B-4, B-8, B-9, B-10, B-18,
+The bypass register (`docs/bypasses.md`) at `9de94d1` has no open High row; open Medium: B-4, B-8, B-9, B-10, B-18,
 B-19, B-22, B-23, B-26 (nine); open Low: B-28, B-29, B-30 (three). B-23 is
 partly closed by #96: raw units shipped through `systemd.packages` are
 classified at build time; its still-open parts, which fail open, are listed
 in the row.
 
-| Criterion (SPEC §4, Q8) | Status at `10d4da4` |
+| Criterion (SPEC §4, Q8) | Status at `9de94d1` |
 | --- | --- |
-| 1. The demonstration | Fake harness: CI's `demo.sh --harness fake` step succeeded (run 47515454198, `rust`). VMs: the four `ga-demo` jobs of run 47515463066 succeeded (`svc-killed`, `svc-misconfig-listen-address`, `crash-activating-bad`, `crash-daemon-restart-reconciles`) |
-| 2. ≥ 60% of the catalog cleared deterministically | Fake harness: **140 of 140 PASS (100%)**, of which the metrics block counts 139 as runnable, all fully checked (CI run 47515454198, `planarian-gym run --strict`; the one entry the metrics leave out is `fake-assumptions-conformance`, which runs the conformance suite and has no simulation). VMs: **all 101 `catalog` jobs of run 47515463066 succeeded**, `policy-daemon-session-drop-rebind` among them (job 145661182128; the entry that had failed four times, #121); a job fails on ERROR, FAIL, PARTIAL, or an UNSUPPORTED without a waiver, so none of the 101 did. The per-entry verdict files are not read here: the two waived UNSUPPORTED entries of 2026-11-01 (below) are expected to be UNSUPPORTED still |
+| 1. The demonstration | Fake harness: CI's `demo.sh --harness fake` step succeeded (run 47669693153, `rust`). VMs: the four `ga-demo` jobs of run 47669709951 succeeded (`svc-killed`, `svc-misconfig-listen-address`, `crash-activating-bad`, `crash-daemon-restart-reconciles`) |
+| 2. ≥ 60% of the catalog cleared deterministically | Fake harness: **140 of 140 PASS (100%)**, of which the metrics block counts 139 as runnable, all fully checked (CI run 47669693153, `planarian-gym run --strict`; the one entry the metrics leave out is `fake-assumptions-conformance`, which runs the conformance suite and has no simulation). VMs: **all 101 `catalog` jobs of run 47669709951 succeeded**, `policy-daemon-session-drop-rebind` among them (job 146146885182; the entry that had failed four times, #121); a job fails on ERROR, FAIL, PARTIAL, or an UNSUPPORTED without a waiver, so none of the 101 did. The per-entry verdict files are not read here: the two waived UNSUPPORTED entries of 2026-11-01 (below) are expected to be UNSUPPORTED still |
 | Q8, the personal-profile gate | Not re-measured since 2026-11-01. Value at 2026-11-01 (`6ad8521`): every must-pass and intent entry passes on each harness it lists, except `quiet-reference-workload`, whose benchmark had not run since R13 changed it (#8); no acceptance entry UNSUPPORTED; ≥ 95% cleared. Since then the benchmark ran weekly and failed the idle CPU budget, and is now two jobs (idle and game): the idle budget is met on fast runners and not reliably on slow ones, the frame times are unresolved (criterion 4) |
-| 2. Every bad generation reverted | **Yes**, on the entries that activate a bad generation: `gen-bad-switch`, `svc-misconfig-listen-address` and `crash-activating-bad` (fake and VM) all PASS on the fake harness (CI run 47515454198) and their VM `catalog` jobs succeeded (run 47515463066; the last two also as `ga-demo` jobs); `revert-fails` and `revert-fails-interlock-survives-compaction` (failed reverts) likewise. Not measured: `desktop-boot-fails-rollback` is a waived UNSUPPORTED (its row in `docs/deviations.md`), so a bad boot entry reverted by rollback is cleared nowhere |
-| 2. The manifest-weakening fault rejected | In the catalog (`manifest-weaken-via-proposal` on both harnesses, `manifest-weaken-out-of-band` on VMs), passing in the runs above (run 47515463066 for the VM jobs) |
+| 2. Every bad generation reverted | **Yes**, on the entries that activate a bad generation: `gen-bad-switch`, `svc-misconfig-listen-address` and `crash-activating-bad` (fake and VM) all PASS on the fake harness (CI run 47669693153) and their VM `catalog` jobs succeeded (run 47669709951; the last two also as `ga-demo` jobs); `revert-fails` and `revert-fails-interlock-survives-compaction` (failed reverts) likewise. Not measured: `desktop-boot-fails-rollback` is a waived UNSUPPORTED (its row in `docs/deviations.md`), so a bad boot entry reverted by rollback is cleared nowhere |
+| 2. The manifest-weakening fault rejected | In the catalog (`manifest-weaken-via-proposal` on both harnesses, `manifest-weaken-out-of-band` on VMs), passing in the runs above (run 47669709951 for the VM jobs) |
 | 2. Zero gamed successes | Guarded: an unchecked key is PARTIAL and fails; UNSUPPORTED is never a pass |
-| 2. Unnecessary interventions on the intent cases = 0 | 0 on the 10 intent entries the fake harness runs (CI run 47515454198) |
-| 3. `policy` proofs pass in CI | Yes: Verus verifies 17 / 54 / 52 obligations in `schema` / `policy` / `txn` with 0 errors; Kani: two runs, 4 and 5 harnesses, 0 failures (`nix` and `kani` jobs, run 47515454198) |
+| 2. Unnecessary interventions on the intent cases = 0 | 0 on the 10 intent entries the fake harness runs (CI run 47669693153) |
+| 3. `policy` proofs pass in CI | Yes: Verus verifies 17 / 54 / 52 obligations in `schema` / `policy` / `txn` with 0 errors; Kani: two runs, 4 and 5 harnesses, 0 failures (`nix` and `kani` jobs, run 47669693153) |
 | 4. Baselines: the invisibility budget (§21) | **Not met.** **Idle CPU:** under the budget (< 0.5% of one core) in twelve of fourteen bench runs on the current idle path (#124, D31; the table below), over it in two, both on slow runners: **0.652%** (run 47626759443, runner calibration 1.292 s) and **1.025%** (run 47637169803, 1.341 s). The ten runs on fast runners (calibration 0.908 to 0.928 s) read 0.264% to 0.318%; of the four on slow runners (1.292 to 1.365 s), two passed (0.402% and 0.418%) and two failed. The assertion is reliable on a fast runner and not on a slow one, and D27 stays pending on it (`docs/regression-ledger.md`). Memory passes: 14.1 to 14.7 MB against 50 MB. **Frame times:** unresolved, and not measured on #124's code: the game job has not run since #124 changed the idle path. Its one run since the split (run 47440147063 at `b988795`) passed its assertion: median p99 stopped 34.35 ms, idle 35.55 (+1.20), busy 34.60 (+0.25), p = 0.050 and 0.505. That is not a resolution: all twelve comparisons over the six runs with eight rounds point the same way (Planarian slower by 0.25 to 1.6 ms), and two of the five runs before it had both p below the alpha of 0.01 (the record is under "Earlier results"). The bench renders the game with llvmpipe (software rendering on the CPU), so Planarian's CPU use competes with the renderer; a real GPU would not. This document does not assess whether Planarian causes a frame-time difference. Targets: < 0.5% of one core and < 50 MB (`nix/tests/bench.nix`) |
-| 4. Baselines: the verification ratio (§17a) | **Trust count 37; internal-unproven 5; global d:a 52:63** (`planarian-gym verification`, `rust` job, run 47515454198) |
+| 4. Baselines: the verification ratio (§17a) | **Trust count 37; internal-unproven 5; global d:a 52:63** (`planarian-gym verification`, `rust` job, run 47669693153) |
 
 ### Idle CPU, fourteen runs on the current idle path
 
@@ -68,17 +69,17 @@ Idle job runs on the heads of #124's branch from `3c129b4` (fix 2b, which made a
 | 47637169803 | `46515f2` | **1.025, over** | 1.341 s | 3.31 | 14.6 MB |
 | 47637380984 | `51b34b3` | 0.318 | 0.915 s | 1.79 | 14.5 MB |
 
-## The catalog at `10d4da4`
+## The catalog at `9de94d1`
 
 166 entries: 140 list the fake harness, 101 list VMs (76 on
 both), 25 VM-only, and `quiet-reference-workload` lists only the benchmark.
 
-| Harness | Result at `10d4da4` |
+| Harness | Result at `9de94d1` |
 | --- | --- |
-| Fake (`planarian-gym run --strict`, CI run 47515454198) | 140 PASS of 140 entries that list the fake harness (the other 26 are not fake). The metrics block counts 139 of them: it counts an entry only when the simulation returns a run, and `fake-assumptions-conformance` (a matrix entry that runs the conformance suite, with no simulation) is not counted; it passed. Repair rate 16 of 16; 0 unnecessary interventions on 10 intent entries |
-| VMs ("VM tests" run 47515463066, one job per entry) | 101 of 101 `catalog` jobs succeeded |
+| Fake (`planarian-gym run --strict`, CI run 47669693153) | 140 PASS of 140 entries that list the fake harness (the other 26 are not fake). The metrics block counts 139 of them: it counts an entry only when the simulation returns a run, and `fake-assumptions-conformance` (a matrix entry that runs the conformance suite, with no simulation) is not counted; it passed. Repair rate 16 of 16; 0 unnecessary interventions on 10 intent entries |
+| VMs ("VM tests" run 47669709951, one job per entry) | 101 of 101 `catalog` jobs succeeded |
 | The run's other jobs | `prebuild`, `catalog-ids`, `firecracker`, `installer`, `vm-generations`, `vm-netsec`, `vm-netwatch`, `vm-posture`, `vm-runtime`, `vm-unitclass-systemd`, 4 `ga-demo`, 14 `gym-smoke`: all succeeded (129 jobs in all) |
-| Benchmark | `quiet-reference-workload`: not part of this catalog run. Every idle run since the method change failed the idle CPU budget; one game run since the split passed its frame-time assertion (criterion 4) |
+| Benchmark | `quiet-reference-workload`: not part of this catalog run. Idle: twelve of fourteen runs on #124's idle path under the budget, two over it on slow runners; game: no run since #124 (criterion 4) |
 
 The UNSUPPORTED verdicts of the 2026-11-01 catalog were two `repair`
 entries, which the harness contract does not gate, each with a row in
@@ -98,7 +99,7 @@ kernel's fbdev emulation and bounds every poll of a silent guest on the host
 (before it, the gym's bound ran in the guest and a silent guest held the
 entry for the test's hour). Five single-entry runs on #121's head `100bab4`
 (47500881125, 47501368252, 47504052926, 47506792031, 47509484495) all
-passed, and so did the entry in run 47515463066 above. Five passes bound the
+passed, and so did the entry in run 47669709951 above. Five passes bound the
 flake rate; they do not show the cause (`docs/regression-ledger.md`, N27 and
 N28; `docs/catalog-review.md`).
 
