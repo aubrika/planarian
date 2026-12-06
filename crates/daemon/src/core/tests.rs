@@ -3019,6 +3019,41 @@ fn a_killed_held_tool_in_slow_ticks_is_alarmed_then_restarted_within_open_after_
     alarm_then_restart(true, true);
 }
 
+/// The restart tick does not depend on the tick's hold budget (#124
+/// review: was the VM's sooner repair D29's one-tick deferral?). The daemon
+/// holds the killed tool itself, its hold call hangs past the whole budget
+/// in the alarm tick, and the restart comes in the same tick as with the
+/// budget unspent: the incident's repair is not gated by the hold budget.
+#[test]
+fn a_spent_hold_budget_does_not_move_the_restart() {
+    let restart_tick = |hang: bool| {
+        let web = UnitId::service("gym-web");
+        // No OnFailure=: the daemon holds the kill itself (a hold call).
+        let mut r = rig_with_network_tool(true, false);
+        r.ticks(3);
+        if hang {
+            r.fake.w().hold_hangs = Some(Millis(HOLD_WAIT.0 + 1_000));
+        }
+        r.fake.w().kill(&web);
+        let mut alarm = None;
+        for t in 1..=20u8 {
+            r.ticks(1);
+            if alarm.is_none() && hold_alarms(&r, &web) >= 1 {
+                alarm = Some(t);
+            }
+            if r.calls("restart(service:gym-web)") >= 1 {
+                return (alarm, t, r.calls("hold(service:gym-web"));
+            }
+        }
+        panic!("never restarted: {:?}", r.core.notices)
+    };
+    let (alarm, plain, _) = restart_tick(false);
+    let (alarm_hung, hung, holds) = restart_tick(true);
+    assert!(holds >= 1, "precondition: the daemon's hold call ran");
+    assert_eq!(alarm_hung, alarm, "the alarm moved");
+    assert_eq!(hung, plain, "a spent hold budget moved the restart");
+}
+
 /// Killed outside Planarian (SIGKILL; OnFailure= holds it): a fault, never
 /// the inferred intent of the residue rule. Restarted at once without
 /// asking, alarmed once, and the hold lifts once it is back.
