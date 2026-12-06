@@ -88,9 +88,10 @@ struct UnmanagedPick {
 /// counts as held (fail closed) and its job goes on in the host.
 pub const HOLD_WAIT: Millis = Millis::secs(5);
 /// The residue rule's second looks (a unit it read stopped, asked again before
-/// it acts on that) share this much time a tick, apart from the hold budget:
-/// a mass stop, or one hung read, must not defer every hold and lift of the
-/// tick (D29). Spent, a unit takes the path it took before the second look.
+/// it acts on that) and the repair's (a unit about to be restarted, D32)
+/// share this much time a tick, apart from the hold budget: a mass stop, or
+/// one hung read, must not defer every hold and lift of the tick (D29).
+/// Spent, a unit takes the path it took before the second look.
 pub const RESIDUE_LOOK_WAIT: Millis = Millis::secs(5);
 /// §12d: how long a hold the host has not confirmed waits before it is
 /// asked for again (its job may still land meanwhile; the host is checked
@@ -1770,6 +1771,23 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
         up
     }
 
+    /// The repair's second look (D32): whether a unit the tick read down has
+    /// started since (Active, or Transitioning: being started). The same
+    /// read as residue's, charged to the same per-tick budget
+    /// (`RESIDUE_LOOK_WAIT`), so the D29 bound stays one: second looks
+    /// share 5 s a tick. Not made once that is spent, and an unreadable
+    /// answer is not started: the repair then goes ahead as before.
+    fn started_since_read(&mut self, u: &UnitId) -> bool {
+        if self.residue_left.0 == 0 {
+            return false;
+        }
+        let t0 = self.b.clock().boot_now();
+        let started = matches!(self.b.units().observe(u), Ok(Observed::Active | Observed::Transitioning { .. }));
+        let took = self.b.clock().boot_now().0.saturating_sub(t0.0);
+        self.residue_left = Millis(self.residue_left.0.saturating_sub(took));
+        started
+    }
+
     /// Asks the host to lift a hold already journaled as lifted. A lift the
     /// host has not confirmed is noticed once, then retried quietly.
     fn lift_host(&mut self, u: &UnitId) {
@@ -3042,6 +3060,17 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
                     self.incident_parked.insert(inc.id, t);
                 }
             }
+            // D32: the tick read the target down before its probes (seconds,
+            // ten under a hold), and a start since then (a person's, or
+            // systemd's) must not become a restart of a unit that is running
+            // (the D29 rule, on the repair path). Ask again; started or
+            // starting, the repair is not made: no attempt is recorded and no
+            // budget spent, and the next tick's read decides. Still down, or
+            // unreadable, or the second-look budget spent: repaired as before.
+            Some(c)
+                if matches!(&c.transition, Transition::RestartUnit(u)
+                    if matches!(s.status(u, defs), UnitStatus::Failed(_) | UnitStatus::Stopped)
+                        && self.started_since_read(u)) => {}
             Some(c) => {
                 // Stopped cleanly rather than crashed: likely someone outside
                 // Planarian stopped it. Say how to make that stick.
