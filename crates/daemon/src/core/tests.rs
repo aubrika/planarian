@@ -6171,6 +6171,126 @@ mod unmanaged_tools {
         assert!(r.core.asm.extra.is_empty(), "the batch carries the manifest's units alone");
     }
 
+    /// `carried` fills only the batch's room (prop-auditor, #124): with 40
+    /// carried, the pick holds at most `UNMANAGED_BATCH` ids; a carried unit
+    /// that left the unmanaged set is not asked; one already always looked
+    /// at takes no carried slot.
+    #[test]
+    fn the_pick_takes_only_as_many_carried_as_fit() {
+        let (mut r, names) = rotating(60);
+        let h = names[0].clone();
+        r.fake.w().held.insert(h.clone());
+        r.ticks(1);
+        let others: Vec<UnitId> = names[1..41].to_vec();
+        let gone = UnitId::service("x@gone");
+        r.core.unmanaged_carry = [gone.clone(), h.clone()].into_iter().chain(others.iter().cloned()).collect();
+        let _ = r.core.observe();
+        let pick = r.core.unmanaged_pick.as_ref().expect("a pick");
+        assert!(pick.ids.len() <= crate::hold::UNMANAGED_BATCH, "{} ids", pick.ids.len());
+        assert!(!pick.ids.contains(&gone), "a departed unit was asked");
+        let room = crate::hold::UNMANAGED_BATCH - 1 - crate::hold::UNMANAGED_OBSERVE_PER_TICK;
+        assert!(others[..room].iter().all(|u| pick.ids.contains(u)), "the held one took a carried slot");
+    }
+
+    /// On the apart path's combined command too, a carried instance that is
+    /// read leaves the carry (prop-auditor, #124).
+    #[test]
+    fn a_carried_instance_read_in_the_combined_command_leaves_the_carry() {
+        let (mut r, names) = rotating(20);
+        r.fake.w().observe_counts.clear();
+        r.ticks(1);
+        let c = names.iter().find(|u| r.fake.w().observe_counts.contains_key(*u)).expect("one was read").clone();
+        r.core.unmanaged_carry = vec![c.clone()];
+        // A manifest unit fails the batch: the unmanaged tools are asked apart.
+        r.fake.w().batch_poison.insert(UnitId::service("gym-web"));
+        r.fake.w().observe_counts.clear();
+        r.ticks(1);
+        assert!(r.fake.w().observe_counts.get(&c).copied().unwrap_or(0) >= 1, "precondition: read");
+        assert!(r.core.unmanaged_carry.is_empty(), "read, and still carried");
+    }
+
+    /// The found instances' budget boundary: a command that spends exactly
+    /// the budget leaves none for the next (`spent >= budget` stops).
+    #[test]
+    fn found_instances_stop_at_exactly_the_budget() {
+        let (mut r, _) = rotating(1);
+        {
+            let mut w = r.fake.w();
+            let now = w.now;
+            for i in 0..100 {
+                let u = UnitId::service(&format!("x@n{i:03}"));
+                w.units.insert(u.clone(), UnitSim::active(now));
+                w.steers_traffic(&u);
+            }
+            w.command_cost = crate::hold::UNMANAGED_BUDGET;
+            w.observe_many_calls = 0;
+        }
+        r.ticks(1);
+        assert_eq!(r.fake.w().observe_many_calls, 2, "the batch, and one command that spent exactly the budget");
+    }
+
+    /// More than one batch of always-looked-at tools missed by the batch (a
+    /// mass of host holds this tick) are every one read, however slow: they
+    /// are not left to the budget, as on the apart path.
+    #[test]
+    fn every_missed_always_observed_tool_is_read_whatever_the_cost() {
+        let (mut r, names) = rotating(60);
+        // The next batch's rotation (8 from the cursor); hold 40 others.
+        let start = r.core.unmanaged_cursor % names.len();
+        let next: Vec<UnitId> =
+            (0..crate::hold::UNMANAGED_OBSERVE_PER_TICK).map(|i| names[(start + i) % names.len()].clone()).collect();
+        let held: Vec<UnitId> = names.iter().filter(|u| !next.contains(u)).take(40).cloned().collect();
+        {
+            let mut w = r.fake.w();
+            for u in &held {
+                w.held.insert(u.clone());
+            }
+            w.command_cost = Millis(crate::hold::UNMANAGED_BUDGET.0 + 100);
+            w.observe_counts.clear();
+        }
+        r.ticks(1);
+        let w = r.fake.w();
+        assert!(held.iter().all(|u| w.observe_counts.get(u).copied().unwrap_or(0) >= 1), "a held tool was left unread");
+    }
+
+    /// On the apart path, carried instances go ahead of the rotation. When
+    /// the budget stops the read after the carried ones' first command, the
+    /// rotation's units in the next one are skipped that tick while the
+    /// cursor moves on; they come round again in the next cycle. The carry
+    /// only drains on that path, so the skip ends with it: every unit is
+    /// read within the drain plus two cycles (prop-auditor, #124).
+    #[test]
+    fn carried_instances_ahead_of_the_rotation_do_not_starve_it() {
+        let (mut r, _) = many(crate::hold::UNMANAGED_BATCH + 1);
+        r.ticks(8);
+        let rotating: Vec<UnitId> = (0..24).map(|i| UnitId::service(&format!("x@{i:02}"))).collect();
+        let carried: Vec<UnitId> = (0..40).map(|i| UnitId::service(&format!("x@c{i:02}"))).collect();
+        {
+            let mut w = r.fake.w();
+            let now = w.now;
+            for u in rotating.iter().chain(&carried) {
+                w.units.insert(u.clone(), UnitSim::active(now));
+            }
+        }
+        r.core.network_tools = Some(["t@".to_string(), "x@".to_string()].into_iter().collect());
+        r.ticks(1);
+        r.core.unmanaged_carry = carried.clone();
+        // The always-observed tools' two commands leave budget for one more:
+        // the first carried command, not the one after it.
+        r.fake.w().command_cost = Millis(crate::hold::UNMANAGED_BUDGET.0 * 2 / 5);
+        r.fake.w().observe_counts.clear();
+        let all = rotating.len() + carried.len();
+        let cycle = all.div_ceil(crate::hold::UNMANAGED_OBSERVE_PER_TICK);
+        let drain = carried.len().div_ceil(crate::hold::UNMANAGED_BATCH);
+        r.ticks(drain + 2 * cycle);
+        let w = r.fake.w();
+        let unread: Vec<&UnitId> =
+            rotating.iter().chain(&carried).filter(|u| w.observe_counts.get(*u).copied().unwrap_or(0) == 0).collect();
+        assert!(unread.is_empty(), "starved after {} ticks: {unread:?}", drain + 2 * cycle);
+        drop(w);
+        assert!(r.core.unmanaged_carry.is_empty(), "the carry drained");
+    }
+
     /// The carry keeps protecting instances first, so the next pick, which
     /// takes as many as fit, reads them before the others; what is read
     /// leaves it.
