@@ -6114,6 +6114,67 @@ mod unmanaged_tools {
         assert_eq!(quiet.iter().filter(|u| read(u)).count(), cap, "the others: the cap");
     }
 
+    /// Fix 2b (prop-auditor, #124): a tool chosen for the batch that leaves
+    /// the unmanaged set later in the same observation (the generation stops
+    /// exporting it) gets nothing from the batch's answer: no latch, no state.
+    #[test]
+    fn a_tool_that_leaves_the_unmanaged_set_after_the_pick_is_not_applied() {
+        let x = UnitId::service("x@00");
+        let (mut r, _) = rotating(1);
+        assert!(r.core.unmanaged_latch.contains_key(&x), "precondition: seen");
+        // x@ is no longer a network tool; another one keeps the set non-empty.
+        r.core.network_tools = Some(["some-vpn".to_string()].into_iter().collect());
+        r.ticks(1);
+        assert!(!r.core.unmanaged.contains(&x), "precondition: it left");
+        assert!(!r.core.unmanaged_latch.contains_key(&x), "the batch's answer was applied to a tool no longer watched");
+    }
+
+    /// Fix 2b (prop-auditor, #124): the batch is chosen with the journal's
+    /// holds as they are now, so a hold journaled since the last observation
+    /// is read in the batch, with no command of its own.
+    #[test]
+    fn a_journaled_hold_since_the_last_observation_is_read_in_the_batch() {
+        let (mut r, names) = rotating(20);
+        r.fake.w().observe_counts.clear();
+        r.ticks(1);
+        // Read this tick, so not in the next tick's rotation.
+        let h = names.iter().find(|u| r.fake.w().observe_counts.contains_key(*u)).expect("one was read").clone();
+        let now = r.fake.w().now;
+        r.core
+            .ex
+            .kernel
+            .journal
+            .append(now, Record::HoldApplied { unit: h.clone(), by: planarian_txn::ledger::HoldBy::OnFailure })
+            .unwrap();
+        {
+            let mut w = r.fake.w();
+            w.observe_counts.clear();
+            w.observe_many_calls = 0;
+        }
+        r.ticks(1);
+        let w = r.fake.w();
+        assert!(w.observe_counts.get(&h).copied().unwrap_or(0) >= 1, "the journaled hold's tool was not read");
+        assert_eq!(w.observe_many_calls, 1, "read in the batch, with no command of its own");
+    }
+
+    /// A lift the host has not confirmed keeps its tool always looked at
+    /// (prop-auditor, #124; before fix 2b too): read every tick, not left to
+    /// the rotation.
+    #[test]
+    fn a_tool_whose_lift_is_unconfirmed_is_read_every_tick() {
+        let (mut r, names) = rotating(20);
+        r.fake.w().observe_counts.clear();
+        r.ticks(1);
+        let u = names.iter().find(|u| r.fake.w().observe_counts.contains_key(*u)).expect("one was read").clone();
+        for _ in 0..3 {
+            let now = r.fake.w().now;
+            r.core.lift_unconfirmed.insert(u.clone(), now);
+            r.fake.w().observe_counts.clear();
+            r.ticks(1);
+            assert!(r.fake.w().observe_counts.get(&u).copied().unwrap_or(0) >= 1, "left to the rotation");
+        }
+    }
+
     /// Fix 2b, 4: the batch reads early in the tick; a tool it read stopped
     /// that starts before the hold decision is let off by the hold's second
     /// look (`started_now`): no hold, no alarm.
