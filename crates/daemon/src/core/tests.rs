@@ -6114,6 +6114,102 @@ mod unmanaged_tools {
         assert_eq!(quiet.iter().filter(|u| read(u)).count(), cap, "the others: the cap");
     }
 
+    /// #124 review: the found instances read after the batch are charged to
+    /// the unmanaged budget: a hundred protecting instances appearing at once
+    /// with systemd slow cost one command past the batch, not four; the ones
+    /// left unread are carried, and read the next tick when the budget allows.
+    #[test]
+    fn found_instances_are_read_within_the_budget_and_the_rest_the_next_tick() {
+        let (mut r, _) = rotating(1);
+        let new: Vec<UnitId> = (0..100).map(|i| UnitId::service(&format!("x@n{i:03}"))).collect();
+        {
+            let mut w = r.fake.w();
+            let now = w.now;
+            for u in &new {
+                w.units.insert(u.clone(), UnitSim::active(now));
+                w.steers_traffic(u);
+            }
+            w.command_cost = Millis(crate::hold::UNMANAGED_BUDGET.0 + 100);
+            w.observe_many_calls = 0;
+            w.observe_counts.clear();
+        }
+        r.ticks(1);
+        let read = |r: &Rig| new.iter().filter(|u| r.fake.w().observe_counts.contains_key(*u)).count();
+        assert_eq!(r.fake.w().observe_many_calls, 2, "the batch, and one command before the budget was spent");
+        assert_eq!(read(&r), crate::hold::UNMANAGED_BATCH, "one command's worth read");
+        assert_eq!(r.core.unmanaged_carry.len(), 100 - crate::hold::UNMANAGED_BATCH, "the rest carried");
+        // Cheap again: the carried ones are read the next tick.
+        r.fake.w().command_cost = Millis(0);
+        r.ticks(1);
+        assert_eq!(read(&r), 100, "the carried ones were not read the next tick");
+        assert!(r.core.unmanaged_carry.is_empty());
+    }
+
+    /// The carry keeps protecting instances first, so the next pick, which
+    /// takes as many as fit, reads them before the others; what is read
+    /// leaves it.
+    #[test]
+    fn the_carry_puts_protecting_instances_first() {
+        let (mut r, names) = rotating(4);
+        let (q, p, gone) = (names[0].clone(), names[1].clone(), names[2].clone());
+        r.core.unmanaged_carry = vec![gone.clone()];
+        let protecting: BTreeSet<UnitId> = [p.clone()].into();
+        r.core.carry_forward(std::slice::from_ref(&gone), vec![q.clone(), p.clone()], &protecting);
+        assert_eq!(r.core.unmanaged_carry, vec![p, q], "protecting first, and the read one gone");
+    }
+
+    /// A carried instance the rotation would not reach this tick is read in
+    /// the batch, ahead of the rotation, with no command of its own.
+    #[test]
+    fn a_carried_instance_rides_in_the_next_batch() {
+        let (mut r, names) = rotating(20);
+        r.fake.w().observe_counts.clear();
+        r.ticks(1);
+        // Read this tick, so not in the next tick's rotation.
+        let c = names.iter().find(|u| r.fake.w().observe_counts.contains_key(*u)).expect("one was read").clone();
+        r.core.unmanaged_carry = vec![c.clone()];
+        {
+            let mut w = r.fake.w();
+            w.observe_counts.clear();
+            w.observe_many_calls = 0;
+        }
+        r.ticks(1);
+        let w = r.fake.w();
+        assert!(w.observe_counts.get(&c).copied().unwrap_or(0) >= 1, "the carried instance was not read");
+        assert_eq!(w.observe_many_calls, 1, "in the batch");
+        drop(w);
+        assert!(r.core.unmanaged_carry.is_empty());
+    }
+
+    /// The carry goes ahead of the rotation in the batch's pick; a carried
+    /// instance that the rotation also picks is asked once, and every answer
+    /// lands on its own unit.
+    #[test]
+    fn a_carried_instance_is_read_in_the_next_batch_once() {
+        let (mut r, names) = rotating(3);
+        // The rotation's order this tick: the carried one is its first, so a
+        // duplicate would sit early in the pick and shift the answers after it.
+        let start = r.core.unmanaged_cursor % names.len();
+        let (carried, last) = (names[start].clone(), names[(start + 2) % names.len()].clone());
+        r.core.unmanaged_carry = vec![carried.clone()];
+        {
+            let mut w = r.fake.w();
+            w.observe_many_calls = 0;
+            w.observe_counts.clear();
+            // The rotation's last protects now: its own answer, applied,
+            // latches it.
+            w.steers_traffic(&last);
+        }
+        r.ticks(1);
+        let w = r.fake.w();
+        assert_eq!(w.observe_many_calls, 1, "in the batch");
+        assert!(names.iter().all(|u| w.observe_counts.get(u) == Some(&1)), "each once: {:?}", w.observe_counts);
+        drop(w);
+        assert!(r.core.unmanaged_carry.is_empty());
+        assert_eq!(r.core.unmanaged_latch.get(&last), Some(&true), "{last}'s answer did not land on it");
+        assert_eq!(r.core.unmanaged_latch.get(&carried), Some(&false), "another unit's answer landed on {carried}");
+    }
+
     /// Fix 2b (prop-auditor, #124): a tool chosen for the batch that leaves
     /// the unmanaged set later in the same observation (the generation stops
     /// exporting it) gets nothing from the batch's answer: no latch, no state.

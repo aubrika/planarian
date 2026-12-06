@@ -66,6 +66,13 @@ pub const NEW_DECLARATIONS_FOR: Millis = Millis::secs(24 * 3600);
 
 /// How often the running daemon re-reads its journal's hash chain (I18).
 pub const CHAIN_CHECK_EVERY: Millis = Millis::secs(3600);
+/// `units` in their order, each once (a carried instance can also be the
+/// rotation's).
+fn dedup(units: impl IntoIterator<Item = UnitId>) -> Vec<UnitId> {
+    let mut seen = BTreeSet::new();
+    units.into_iter().filter(|u| seen.insert(u.clone())).collect()
+}
+
 /// What `pick_unmanaged` asked the batch to read: the tools, the unmanaged
 /// set they were chosen from, and the rotation's place (`start`, `take`).
 #[derive(Debug)]
@@ -328,6 +335,9 @@ pub struct Core<B: Backends + Clone, S: Store> {
     /// The unmanaged tools this observation's batch was asked to read (D27
     /// fix 2b; `pick_unmanaged`), until `with_unmanaged` takes them.
     unmanaged_pick: Option<UnmanagedPick>,
+    /// Found instances the unmanaged budget left unread, read first by the
+    /// next tick's pick (#124 review), protecting ones first.
+    unmanaged_carry: Vec<UnitId>,
     /// The last `list` of systemd's units for template instances, and when.
     unmanaged_listed: Option<(Timestamp, Option<Vec<UnitId>>)>,
     unmanaged_many_noted: bool,
@@ -538,6 +548,7 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             unmanaged_latch: BTreeMap::new(),
             unmanaged_cursor: 0,
             unmanaged_pick: None,
+            unmanaged_carry: Vec::new(),
             unmanaged_listed: None,
             unmanaged_many_noted: false,
             switch_window: None,
@@ -1188,17 +1199,27 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
                 .into_iter()
                 .chain(others.into_iter().take(crate::hold::UNMANAGED_OBSERVE_PER_TICK))
                 .collect();
-            let missing: Vec<UnitId> = chosen
-                .iter()
-                .chain(&found)
-                .filter(|u| !read.contains(*u))
-                .cloned()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            for chunk in missing.chunks(crate::hold::UNMANAGED_BATCH) {
+            // The always-looked-at ones the batch missed, every one (as the
+            // old path reads them); then the found ones, a command at a time
+            // while the unmanaged budget lasts (#124 review: a hundred
+            // protecting instances with systemd slow are not four timeouts
+            // in one tick). What the budget leaves unread is carried into
+            // the next pick, protecting ones first, ahead of the rotation.
+            let t0 = self.b.clock().now();
+            let always: Vec<UnitId> = chosen.iter().filter(|u| !read.contains(*u)).cloned().collect();
+            for chunk in always.chunks(crate::hold::UNMANAGED_BATCH) {
                 self.observe_unmanaged(&mut s, &mut defs, chunk);
             }
+            let found: Vec<UnitId> = found.into_iter().filter(|u| !read.contains(u) && !always.contains(u)).collect();
+            let mut unread: Vec<UnitId> = vec![];
+            for chunk in found.chunks(crate::hold::UNMANAGED_BATCH) {
+                if self.b.clock().now().0.saturating_sub(t0.0) >= crate::hold::UNMANAGED_BUDGET.0 {
+                    unread.extend_from_slice(chunk);
+                } else {
+                    self.observe_unmanaged(&mut s, &mut defs, chunk);
+                }
+            }
+            self.carry_forward(&read, unread, &s.protecting);
             self.unmanaged_cursor = pick.start + pick.take;
             return (s, defs);
         }
@@ -1213,13 +1234,19 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
         // budget the rotation yields to: no more command time a tick than
         // before the two were combined.
         let t0 = self.b.clock().now();
-        if chosen.len() + take <= crate::hold::UNMANAGED_BATCH {
-            let both: Vec<UnitId> =
-                chosen.iter().cloned().chain((0..take).map(|i| rotate[(start + i) % rotate.len()].clone())).collect();
+        // Instances carried from an earlier tick go ahead of the rotation's.
+        let rot: Vec<UnitId> = dedup(
+            self.carried(&chosen, usize::MAX)
+                .into_iter()
+                .chain((0..take).map(|i| rotate[(start + i) % rotate.len()].clone())),
+        );
+        if chosen.len() + rot.len() <= crate::hold::UNMANAGED_BATCH {
+            let both: Vec<UnitId> = chosen.iter().cloned().chain(rot.iter().cloned()).collect();
             let results = self.b.units().observe_many(&both);
             let failed = both.len() > 1 && results.iter().all(|a| matches!(a.observed, Err(Outcome::Failed(_))));
             if !failed {
                 self.apply_unmanaged(&mut s, &mut defs, &both, results);
+                self.carry_forward(&both, vec![], &s.protecting);
                 return (s, defs);
             }
         }
@@ -1232,8 +1259,17 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
         }
         let spent = self.b.clock().now().0.saturating_sub(t0.0);
         if spent < crate::hold::UNMANAGED_BUDGET.0 {
-            let pick: Vec<UnitId> = (0..take).map(|i| rotate[(start + i) % rotate.len()].clone()).collect();
-            self.observe_unmanaged(&mut s, &mut defs, &pick);
+            // A command at a time while the budget lasts; carried ones not
+            // reached stay carried.
+            let mut read: Vec<UnitId> = vec![];
+            for chunk in rot.chunks(crate::hold::UNMANAGED_BATCH) {
+                if !read.is_empty() && self.b.clock().now().0.saturating_sub(t0.0) >= crate::hold::UNMANAGED_BUDGET.0 {
+                    break;
+                }
+                self.observe_unmanaged(&mut s, &mut defs, chunk);
+                read.extend_from_slice(chunk);
+            }
+            self.carry_forward(&read, vec![], &s.protecting);
             self.unmanaged_cursor = start + take;
         } else {
             self.unmanaged_cursor = start;
@@ -1288,10 +1324,40 @@ impl<B: Backends + Clone, S: Store> Core<B, S> {
             return;
         }
         let start = if rotate.is_empty() { 0 } else { self.unmanaged_cursor % rotate.len() };
-        let ids: Vec<UnitId> =
-            chosen.into_iter().chain((0..take).map(|i| rotate[(start + i) % rotate.len()].clone())).collect();
+        // Instances carried from an earlier tick, as many as fit, ahead of
+        // the rotation's.
+        let carried = self.carried(&chosen, crate::hold::UNMANAGED_BATCH - chosen.len() - take);
+        let ids: Vec<UnitId> = dedup(
+            chosen.into_iter().chain(carried).chain((0..take).map(|i| rotate[(start + i) % rotate.len()].clone())),
+        );
         self.asm.extra = ids.clone();
         self.unmanaged_pick = Some(UnmanagedPick { ids, from: self.unmanaged.clone(), start, take });
+    }
+
+    /// Found instances carried from an earlier tick (`unmanaged_carry`, the
+    /// unmanaged budget having run out), still unmanaged and not among
+    /// `chosen`: at most `room`, protecting ones first (the carry's order).
+    fn carried(&self, chosen: &[UnitId], room: usize) -> Vec<UnitId> {
+        self.unmanaged_carry
+            .iter()
+            .filter(|u| self.unmanaged.contains(*u) && !chosen.contains(*u))
+            .take(room)
+            .cloned()
+            .collect()
+    }
+
+    /// The carry after a tick's reads: what was `read` leaves it, what the
+    /// budget left `unread` joins it, and protecting ones go first.
+    fn carry_forward(&mut self, read: &[UnitId], unread: Vec<UnitId>, protecting: &BTreeSet<UnitId>) {
+        let mut carry: Vec<UnitId> = std::mem::take(&mut self.unmanaged_carry)
+            .into_iter()
+            .chain(unread)
+            .filter(|u| !read.contains(u) && self.unmanaged.contains(u))
+            .collect();
+        let mut seen = BTreeSet::new();
+        carry.retain(|u| seen.insert(u.clone()));
+        carry.sort_by_key(|u| !protecting.contains(u));
+        self.unmanaged_carry = carry;
     }
 
     /// Observe `units` in one backend call and put each in `s` and `defs`,
