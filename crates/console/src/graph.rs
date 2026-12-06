@@ -27,6 +27,9 @@ pub const MIN_WIDTH: f32 = NODE.width + 2.0 * PAD;
 /// Room for a box's state words: the box less its margins, the shape and the
 /// stale clock. Every state's words must fit it (tested).
 pub const STATE_WIDTH: f32 = NODE.width - 16.0 - 18.0 - 18.0;
+
+// The state words stay left of the stale-evidence clock at the box's right edge.
+const _: () = assert!(26.0 + STATE_WIDTH <= NODE.width - 16.0 - 6.0);
 const GAP: f32 = 12.0;
 const PAD: f32 = 12.0;
 const GROUP_HEAD: f32 = 28.0;
@@ -1047,6 +1050,27 @@ mod tests {
             }
         }
         assert!(too_small.is_empty(), "{too_small:#?}");
+    }
+
+    /// A string's estimate is the sum over its characters: never less than the
+    /// summed real advances of the same string, and never more than the sum of
+    /// the per-character estimates.
+    #[test]
+    fn a_strings_estimate_covers_its_real_summed_width() {
+        let bytes = iced_graphics::text::FIRA_SANS_REGULAR.to_vec();
+        let face = ttf_parser::Face::parse(&bytes, 0).expect("a font");
+        let upm = f32::from(face.units_per_em());
+        for s in ["planarian-hold@sshd.service", "Stop repairing this unit", "wants: Running", "a b"] {
+            let real: f32 = s
+                .chars()
+                .map(|c| {
+                    face.glyph_index(c).and_then(|g| face.glyph_hor_advance(g)).map_or(0.0, |a| f32::from(a) / upm)
+                })
+                .sum();
+            assert!(text_em(s) >= real, "{s:?}: estimated {} em, real {real} em", text_em(s));
+            let each: f32 = s.chars().map(glyph_em).sum();
+            assert!((text_em(s) - each).abs() < 1e-4, "{s:?}");
+        }
     }
 
     #[test]
