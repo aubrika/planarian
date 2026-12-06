@@ -407,7 +407,17 @@ pub enum PowerSource {
 }
 
 pub trait SessionBackend {
+    /// A fresh read of the sessions (logind), every call.
     fn sessions(&self) -> Result<Vec<SessionInfo>, Outcome>;
+    /// A cheap fingerprint of what logind has recorded of its sessions,
+    /// without asking it: it changes when a session is created or removed,
+    /// and when logind rewrites a session's record (state, seat, active,
+    /// class, type; not IdleHint, which logind does not record). The state
+    /// asks `sessions` again only when it changes (D27). None when it cannot
+    /// be read; the default, so a backend without one is asked every tick.
+    fn sessions_fingerprint(&self) -> Option<u64> {
+        None
+    }
     fn power(&self) -> Option<PowerSource>;
     /// Whether a compositor runs in this session's own cgroup (§9); None if
     /// the backend cannot see.

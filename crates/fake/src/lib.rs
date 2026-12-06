@@ -251,6 +251,12 @@ pub struct World {
     pub batch_poison: BTreeSet<UnitId>,
     /// How many times the sessions were listed (`loginctl list-sessions`, a process each on the real backend).
     pub session_lists: u64,
+    /// How many times `sessions_fingerprint` was asked.
+    pub session_fingerprints: u64,
+    /// `sessions_fingerprint` cannot read logind's session directory.
+    pub session_dir_unreadable: bool,
+    /// `sessions` fails (logind does not answer).
+    pub sessions_fail: bool,
     /// What a systemd command (`list`, `observe`, `ended_by`, one
     /// `observe_many`) costs, charged to the fake clock as the real ones are.
     pub command_cost: Millis,
@@ -1657,7 +1663,26 @@ impl SessionBackend for Fake {
     fn sessions(&self) -> Result<Vec<SessionInfo>, Outcome> {
         let mut w = self.w();
         w.session_lists += 1;
+        if w.sessions_fail {
+            return Err(Outcome::Failed("loginctl list-sessions failed (scripted)".into()));
+        }
         Ok(w.sessions.clone())
+    }
+
+    fn sessions_fingerprint(&self) -> Option<u64> {
+        // As logind's session files record them: everything but `idle`
+        // (IdleHint is announced on D-Bus, never written to the file).
+        use std::hash::{Hash, Hasher};
+        let mut w = self.w();
+        w.session_fingerprints += 1;
+        if w.session_dir_unreadable {
+            return None;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for x in &w.sessions {
+            (&x.id, x.uid, &x.class, &x.seat, x.remote, x.created, x.active).hash(&mut h);
+        }
+        Some(h.finish())
     }
 
     fn compositor_running(&self, s: &SessionInfo) -> Option<bool> {

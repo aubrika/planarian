@@ -2192,6 +2192,67 @@ fn an_update_waiting_in_built(r: &mut Rig) -> TxnId {
     txn
 }
 
+/// D27 (owner decision, Dec 6): the state keeps logind's sessions between
+/// reads, but the §12f activation-window decision reads them itself, fresh:
+/// an IdleHint change, which logind records nowhere the fingerprint sees,
+/// opens the window on the next tick while the state's copy still says the
+/// session is in use.
+#[test]
+fn the_activation_window_reads_the_sessions_itself_while_their_fingerprint_stands() {
+    let mut r = Rig::new();
+    let waiting = an_update_waiting_in_built(&mut r);
+    r.ticks(3);
+    let built = |r: &mut Rig| r.core.ledger().live.get(&waiting).map(|t| t.txn.state.clone()) == Some(TxnState::Built);
+    assert!(built(&mut r), "precondition: waiting while the session is in use");
+    // A change logind records (a second, remote session): the state reads
+    // its sessions on this tick, so the next forced refresh is 12 ticks off.
+    r.fake.w().sessions.push(planarian_schema::SessionInfo {
+        id: "s2".into(),
+        uid: 1001,
+        class: "user".into(),
+        seat: None,
+        remote: true,
+        created: Timestamp(0),
+        active: false,
+        idle: false,
+    });
+    r.ticks(1);
+    assert!(built(&mut r));
+    // The user leaves: IdleHint, which logind does not write to its files.
+    let fingerprint = r.fake.sessions_fingerprint();
+    r.fake.w().sessions.iter_mut().find(|s| s.id == "s1").unwrap().idle = true;
+    assert_eq!(r.fake.sessions_fingerprint(), fingerprint, "precondition: the fingerprint stands");
+    let before = r.fake.w().session_lists;
+    r.ticks(1);
+    assert!(!built(&mut r), "the window opened on the decision's own read");
+    assert!(r.fake.w().session_lists > before, "the decision read the sessions");
+    assert!(
+        r.core.asm.sessions.iter().any(|s| s.id == "s1" && !s.idle),
+        "precondition: the state's copy still says in use, so it was not what decided"
+    );
+}
+
+/// D27: request authorization reads the state's copy of logind's sessions;
+/// a session that becomes, or stops being, Active is in it within a tick
+/// (logind's `seat_set_active` rewrites the session files, so the
+/// fingerprint changes).
+#[test]
+fn authorization_sees_a_session_become_or_stop_being_active_within_a_tick() {
+    let mut r = Rig::new();
+    seated_session(&mut r, false);
+    r.ticks(2);
+    let active = |r: &mut Rig| matches!(r.core.authz(&ALICE.in_session("s1")).actor, Actor::User { active: true, .. });
+    let set = |r: &mut Rig, on: bool| r.fake.w().sessions.iter_mut().find(|s| s.id == "s1").unwrap().active = on;
+    assert!(active(&mut r));
+    set(&mut r, false);
+    r.ticks(1);
+    assert!(!active(&mut r), "lost Active: seen within a tick");
+    r.ticks(3);
+    set(&mut r, true);
+    r.ticks(1);
+    assert!(active(&mut r), "became Active: seen within a tick");
+}
+
 /// Tick until the diagnoser's Rollback is parked for approval; its hash.
 fn until_rollback_asks(r: &mut Rig) -> Hash {
     for _ in 0..200 {

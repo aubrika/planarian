@@ -425,9 +425,10 @@ fn a_tick_asks_systemd_about_all_the_units_in_one_command() {
     assert!(defs.contains_key(&web));
 }
 
-/// A tick lists logind's sessions once (`loginctl list-sessions` is a process
-/// each; `foreground` listed them again): the foreground check works on the
-/// sessions the tick has.
+/// A tick lists logind's sessions at most once (`loginctl list-sessions` is
+/// a process each; `foreground` listed them again), and, since D27, not at
+/// all while their fingerprint stands (fail closed: once a tick while it
+/// cannot be read); the foreground check works on the sessions the tick has.
 #[test]
 fn a_tick_lists_the_sessions_once() {
     let (fake, mut a) = rig();
@@ -436,7 +437,13 @@ fn a_tick_lists_the_sessions_once() {
     for _ in 0..5 {
         tick(&fake, &mut a);
     }
-    assert_eq!(fake.w().session_lists, 5, "one listing a tick");
+    assert_eq!(fake.w().session_lists, 0, "nothing changed: no listing");
+    fake.w().session_dir_unreadable = true;
+    for _ in 0..5 {
+        tick(&fake, &mut a);
+    }
+    assert_eq!(fake.w().session_lists, 5, "fingerprint unreadable: one listing a tick");
+    fake.w().session_dir_unreadable = false;
     // The foreground check still sees a live session's foreground work.
     fake.w().sessions.push(SessionInfo {
         id: "c1".into(),
@@ -609,4 +616,92 @@ fn a_single_failing_unit_is_not_asked_a_second_time() {
         (w.observe_single_calls, w.observe_many_calls)
     };
     assert_eq!((single, many), (0, 1), "the one unit is asked once, in the batch");
+}
+
+fn session(id: &str, active: bool, idle: bool) -> SessionInfo {
+    SessionInfo {
+        id: id.into(),
+        uid: 1000,
+        class: "user".into(),
+        seat: Some("seat0".into()),
+        remote: false,
+        active,
+        idle,
+        created: Timestamp(0),
+    }
+}
+
+/// D27 (owner decision, Dec 6): what logind records in its session files is
+/// in the state within a tick, as when it was read every tick: a session
+/// that appears, one that becomes or stops being Active (logind's
+/// `seat_set_active` rewrites both sessions' files), one that goes. Each
+/// costs one read, and a tick with no change costs none.
+#[test]
+fn what_logind_records_of_a_session_is_seen_within_a_tick() {
+    let (fake, mut a) = rig();
+    tick(&fake, &mut a);
+    let lists = |fake: &planarian_fake::Fake| fake.w().session_lists;
+    let before = lists(&fake);
+    fake.w().sessions.push(session("s1", false, false));
+    tick(&fake, &mut a);
+    assert_eq!(a.sessions.iter().map(|s| (s.id.as_str(), s.active)).collect::<Vec<_>>(), vec![("s1", false)]);
+    fake.w().sessions[0].active = true;
+    tick(&fake, &mut a);
+    assert!(a.sessions[0].active, "became Active: seen within a tick");
+    tick(&fake, &mut a);
+    fake.w().sessions[0].active = false;
+    tick(&fake, &mut a);
+    assert!(!a.sessions[0].active, "lost Active: seen within a tick");
+    fake.w().sessions.clear();
+    tick(&fake, &mut a);
+    assert!(a.sessions.is_empty(), "the session went: seen within a tick");
+    assert_eq!(lists(&fake) - before, 4, "one read per change, none for the tick without one");
+}
+
+/// D27: IdleHint is not in logind's files, so the state's copy of it is read
+/// again only by the forced refresh: within `SESSIONS_REFRESH_EVERY` (12
+/// ticks), never later. (The activation window reads it itself, fresh.)
+#[test]
+fn idle_is_seen_by_the_forced_refresh_within_twelve_ticks() {
+    let (fake, mut a) = rig();
+    fake.w().sessions.push(session("s1", true, false));
+    tick(&fake, &mut a);
+    tick(&fake, &mut a);
+    fake.w().sessions[0].idle = true;
+    let mut seen = None;
+    for t in 1..=13 {
+        tick(&fake, &mut a);
+        if a.sessions[0].idle {
+            seen = Some(t);
+            break;
+        }
+    }
+    let t = seen.expect("idle never seen");
+    assert!(t <= 12, "idle seen after {t} ticks");
+    assert!(t > 1, "idle is not in the fingerprint, so not seen at once ({t}): the fake models logind's file");
+}
+
+/// D27, fail closed: a failed read leaves no stale list and is tried again
+/// on the next tick, whatever the fingerprint says.
+#[test]
+fn a_failed_session_read_is_tried_again_every_tick() {
+    let (fake, mut a) = rig();
+    fake.w().sessions.push(session("s1", true, false));
+    tick(&fake, &mut a);
+    assert_eq!(a.sessions.len(), 1);
+    // The next due read fails (a change, and logind does not answer).
+    fake.w().sessions_fail = true;
+    fake.w().sessions[0].active = false;
+    tick(&fake, &mut a);
+    assert!(a.sessions.is_empty(), "a failed read is no sessions, as before (never the last list)");
+    let before = fake.w().session_lists;
+    tick(&fake, &mut a);
+    tick(&fake, &mut a);
+    assert_eq!(fake.w().session_lists - before, 2, "tried every tick while it fails");
+    fake.w().sessions_fail = false;
+    tick(&fake, &mut a);
+    assert_eq!(a.sessions.len(), 1);
+    let before = fake.w().session_lists;
+    tick(&fake, &mut a);
+    assert_eq!(fake.w().session_lists - before, 0, "read again: back to the fingerprint");
 }

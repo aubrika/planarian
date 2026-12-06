@@ -24,6 +24,12 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const QUIET_INTERVAL: Millis = Millis::secs(60);
 
 pub const TICK: Millis = Millis::secs(5);
+
+/// At most this long between two reads of logind's sessions while their
+/// fingerprint stands still (D27, owner decision Dec 6): it bounds how stale
+/// what logind does not record in its files (IdleHint) can be in the state.
+/// The activation-window decision (§12f) reads them itself, fresh.
+pub const SESSIONS_REFRESH_EVERY: Millis = Millis(12 * TICK.0);
 pub const MIN_STALE: Millis = Millis::secs(30);
 pub const HARDWARE_CADENCE: Millis = Millis::secs(60);
 pub const HARDWARE_CADENCE_BATTERY: Millis = Millis::secs(300);
@@ -94,6 +100,10 @@ pub struct Assembler {
     /// only ever this observation's (a unit whose batch failed this time has
     /// none, and is asked on its own, never given the last one's).
     restarts: BTreeMap<UnitId, Restarts>,
+    /// When `sessions` was last read from logind, and the fingerprint taken
+    /// just before that read; None when the next `observe` must read them
+    /// (never read, the fingerprint unreadable, or the read failed).
+    sessions_read: Option<(Timestamp, u64)>,
 }
 
 impl Assembler {
@@ -406,7 +416,29 @@ impl Assembler {
         let started = b.clock().now();
         let now = started;
 
-        self.sessions = b.sessions().sessions().unwrap_or_default();
+        // logind's sessions, read again only when what it records of them
+        // has changed (their fingerprint), at least every
+        // `SESSIONS_REFRESH_EVERY`, and every tick while the fingerprint or
+        // the read fails (fail closed). A spawn or more every tick was an
+        // idle tick's (D27). The fingerprint is taken before the read, so a
+        // change in between is read on the next tick.
+        let fingerprint = b.sessions().sessions_fingerprint();
+        let due = match (self.sessions_read, fingerprint) {
+            (Some((at, seen)), Some(now_fp)) => now_fp != seen || now.0 >= at.0 + SESSIONS_REFRESH_EVERY.0,
+            _ => true,
+        };
+        if due {
+            match b.sessions().sessions() {
+                Ok(list) => {
+                    self.sessions = list;
+                    self.sessions_read = fingerprint.map(|f| (now, f));
+                }
+                Err(_) => {
+                    self.sessions = vec![];
+                    self.sessions_read = None;
+                }
+            }
+        }
         for s in self.sessions.iter_mut() {
             let seen = *self.session_seen.entry(s.id.clone()).or_insert(now);
             if s.created.0 == 0 {
