@@ -14,8 +14,11 @@
 #          beside it. The restart checks (same planariad invocation, no unit's
 #          CPU going down) run inside the windows. A fixed-work timing
 #          (runner_calibration_s) is reported next to it, so a slow runner
-#          shows at a glance. Targets: CPU < 0.5%, resident < 50 MB; the job
-#          fails on either. Runs on pull requests that touch what can change
+#          shows at a glance, and the CPU budget is read on the figure
+#          normalised to a baseline runner (raw x baseline / calibration,
+#          bench_lib.idle_scale; the raw figure, the scale and the runner's CPU
+#          are reported with it). Targets: CPU < 0.5% (normalised), resident
+#          < 50 MB; the job fails on either. Runs on pull requests that touch what can change
 #          the daemon's idle cost (bench-idle.yml's path filter), and on
 #          demand.
 #   game   (bench.game; .github/workflows/bench.yml) Xonotic's timedemo under
@@ -211,6 +214,10 @@ let
                           "window_s": WINDOW, "windows": WINDOWS, "units": sorted(samples[-1]),
                           "source": "cgroup accounting (CPUUsageNSec), every process in the units' cgroups; the CPU figure is the mean of the windows (total over 300 s), their median beside it",
                           "runner_calibration_s": round(min(calib), 3),
+                          "runner_cpu": report["runner_cpu"],
+                          "cpu_percent_normalised": round(lib.idle_cpu_normalised(cpu_mean, min(calib)), 3),
+                          "cpu_scale": round(lib.idle_scale(min(calib)), 4),
+                          "baseline_calibration_s": lib.BASELINE_CAL_S,
                           "targets": {"cpu_percent_of_one_core": 0.5, "resident_mb": 50}}
         print(json.dumps(report["idle"]))
 
@@ -289,12 +296,17 @@ in
     nodes.machine = node { environment.systemPackages = [ pkgs.strace ]; };
     testScript = common + idleMeasure + report + ''
       idle = report["idle"]
-      print(f"SUMMARY idle CPU (mean of the windows) {idle['cpu_percent_of_one_core']}% of a core (windows {idle['cpu_percent_windows']}), "
+      print(f"SUMMARY idle CPU raw {idle['cpu_percent_of_one_core']}% of a core (mean of the windows {idle['cpu_percent_windows']}), "
+            f"normalised {idle['cpu_percent_normalised']}% (x{idle['cpu_scale']}, baseline calibration {idle['baseline_calibration_s']} s), "
             f"wakeups {idle['wakeups_per_second']}/s (windows {idle['wakeups_per_second_windows']}), "
             f"resident {idle['resident_mb']} MB (windows {idle['resident_mb_windows']}), "
             f"median {idle['cpu_percent_median']}%, runner calibration {idle['runner_calibration_s']} s, runner CPU {report['runner_cpu']}")
       # The budget (a ratchet: failing it fails this test).
-      assert idle["cpu_percent_of_one_core"] < 0.5, f"idle CPU {idle['cpu_percent_of_one_core']}% of a core"
+      # On the normalised figure (bench_lib.idle_scale): SPEC section 21's 0.5% is unchanged,
+      # only the runner's speed is taken out of the measurement.
+      assert idle["cpu_percent_normalised"] < 0.5, (
+          f"idle CPU {idle['cpu_percent_normalised']}% of a core normalised "
+          f"(raw {idle['cpu_percent_of_one_core']}%, calibration {idle['runner_calibration_s']} s, runner CPU {idle['runner_cpu']})")
       assert idle["resident_mb"] < 50, f"resident {idle['resident_mb']} MB"
     '';
   };

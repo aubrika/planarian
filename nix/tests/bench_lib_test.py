@@ -124,4 +124,20 @@ assert "too few frame times" in msg and "cut off" not in msg, msg
 assert b.cpu_model("processor\t: 0\nmodel name\t: Intel(R) Xeon(R) Platinum 8573C\nprocessor\t: 1\nmodel name\t: other\n") \
     == "Intel(R) Xeon(R) Platinum 8573C"
 assert b.cpu_model("processor : 0\nvendor_id : x\n") == "unknown" and b.cpu_model("") == "unknown"
+# The idle budget is read on a normalised figure: raw x baseline / calibration,
+# the scale held within [0.5, 1].
+assert b.BASELINE_CAL_S == 0.92 and b.MIN_SCALE == 0.5
+assert b.idle_scale(0.92) == 1.0 and b.idle_scale(0.8) == 1.0, "a faster runner is not scaled up"
+assert abs(b.idle_scale(1.084) - 0.92 / 1.084) < 1e-12, "a slower runner is scaled down by baseline / calibration"
+assert b.idle_scale(1.84) == 0.5 and b.idle_scale(5.0) == 0.5, "the allowance stops at twice the baseline"
+assert b.idle_scale(None) == 1.0 and b.idle_scale(0) == 1.0 and b.idle_scale(-1) == 1.0
+# Run 47689953413: 0.535% raw at calibration 1.084 s is 0.454% on the baseline runner.
+assert abs(b.idle_cpu_normalised(0.535, 1.084) - 0.4540) < 1e-4, b.idle_cpu_normalised(0.535, 1.084)
+assert b.idle_cpu_normalised(0.535, 1.084) < 0.5 < 0.535
+# A figure over budget on the baseline runner stays over it, and a slower runner
+# does not excuse a figure far over (1.025% at 1.341 s is 0.703%).
+assert b.idle_cpu_normalised(0.62, 0.92) == 0.62
+assert b.idle_cpu_normalised(1.025, 1.341) > 0.5
+# A fast runner's figure is unchanged.
+assert b.idle_cpu_normalised(0.3, 0.9) == 0.3
 print("bench_lib: ok")

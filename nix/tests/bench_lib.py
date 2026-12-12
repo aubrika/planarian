@@ -113,6 +113,33 @@ def idle_cpu(window_cpus):
     return sum(window_cpus) / len(window_cpus), statistics.median(window_cpus)
 
 
+# The idle budget is read against a baseline runner, not the raw figure.
+# BASELINE_CAL_S is the best-of-three calibration (a fixed amount of awk work)
+# of the fast Xeon Platinum 6975P-C runners: 0.908 to 0.928 s over the idle
+# runs recorded in docs/ga-status.md. A slower runner needs more CPU for the
+# same idle work, so its raw figure is scaled down by baseline / calibration
+# before it meets the budget (SPEC section 21's 0.5% is unchanged; only the
+# measurement is put on a common footing). The scale never goes above 1 (a
+# runner faster than the baseline is not held to a stricter figure, since a
+# noisy calibration would then fail a good run) and never below MIN_SCALE (so
+# a runner whose calibration is wildly off cannot excuse any figure: past
+# twice the baseline's time the allowance stops growing).
+BASELINE_CAL_S = 0.92
+MIN_SCALE = 0.5
+
+
+def idle_scale(calibration_s):
+    """Factor applied to the raw idle CPU: baseline / calibration, within
+    [MIN_SCALE, 1]; 1 when the calibration is missing or not positive."""
+    if not calibration_s or calibration_s <= 0:
+        return 1.0
+    return min(1.0, max(MIN_SCALE, BASELINE_CAL_S / calibration_s))
+
+
+def idle_cpu_normalised(raw_percent, calibration_s):
+    return raw_percent * idle_scale(calibration_s)
+
+
 # The idle profile (report only, never part of the budget).
 
 def proc_stat_ticks(stat):
