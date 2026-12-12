@@ -41,6 +41,31 @@ def parse_run(csv, log):
             "engine": engine.group(0) if engine else None}
 
 
+def first_round_error(runs, limit_s, cpu):
+    """None if any run of the first round has a p99; otherwise why the bench
+    stops: a run `timeout` cut off at its limit says the runner is too slow for
+    the limit (the demo is the same every run, so only the runner's speed moves
+    the time it needs), not that data is missing."""
+    if any(r["p99_ms"] is not None for r in runs):
+        return None
+    cut = [r for r in runs if not r["complete"]]
+    if cut:
+        why = (f"{len(cut)} of {len(runs)} runs were cut off by the {limit_s} s limit before the demo finished "
+               f"(frames reached: {[r['frames'] for r in runs]}): the runner is too slow for the limit")
+    else:
+        why = "the runs finished but wrote too few frame times"
+    return f"the first round recorded no frame times: {why}; runner CPU {cpu}"
+
+
+def cpu_model(cpuinfo):
+    """The CPU model of a /proc/cpuinfo text (the guest shows the host's), or 'unknown'."""
+    for line in cpuinfo.splitlines():
+        key, _, value = line.partition(":")
+        if key.strip() == "model name" and value.strip():
+            return value.strip()
+    return "unknown"
+
+
 def mann_whitney_p(a, b):
     """Exact two-sided p of the U statistic, by enumerating every split."""
     pooled = a + b
